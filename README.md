@@ -260,7 +260,9 @@ every external request. This is the local, zero-server counterpart to viewing a
 diff on ForgeHub: the same renderer bundle mounts the same `StructuredDiff`,
 just computed by your `forge` instead of the server. `--no-open` prints the URL
 without launching a browser. Renderer bundles are installed alongside handlers
-by `forge formats add`.
+by `forge formats add`, with the chunks a bundle loads lazily (gltf-scene's 3D
+viewport, and its KTX2 and Draco decoders), so the page needs no network once
+they're installed.
 
 The page takes revisions too — `forge diff --web <base> <head> <file>` renders a
 historical change — and its header names which two versions are on screen, so a
