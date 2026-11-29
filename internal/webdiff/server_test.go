@@ -110,10 +110,11 @@ func TestCSPHeaderPresent(t *testing.T) {
 	}
 }
 
-// gltf-scene's KTX2 and Draco decoders run in workers built from blob: URLs and
-// compile WebAssembly there. Under `script-src 'self'` alone the browser
-// refuses the worker, and the 3D view never finishes loading. Allowing them
-// must not allow JavaScript eval or blob: scripts on the page itself.
+// gltf-scene's KTX2 and Draco decoders run in workers built from blob: URLs,
+// compile WebAssembly there, and (Basis Universal's KTX2 transcoder) build
+// functions with the Function constructor. Under `script-src 'self'` alone the
+// browser refuses the worker, and the 3D view never finishes loading. Allowing
+// them must not allow inline or blob: scripts on the page itself.
 func TestCSPAllowsDecoderWorkers(t *testing.T) {
 	p := newTestPayload(t)
 	csp := doGet(t, withCSP(p.handler()), "/").Header.Get("Content-Security-Policy")
@@ -125,8 +126,8 @@ func TestCSPAllowsDecoderWorkers(t *testing.T) {
 	if got := directives["worker-src"]; got != "blob:" {
 		t.Errorf("worker-src = %q, want %q", got, "blob:")
 	}
-	if got := directives["script-src"]; got != "'self' 'wasm-unsafe-eval'" {
-		t.Errorf("script-src = %q, want %q", got, "'self' 'wasm-unsafe-eval'")
+	if got := directives["script-src"]; got != "'self' 'unsafe-eval'" {
+		t.Errorf("script-src = %q, want %q", got, "'self' 'unsafe-eval'")
 	}
 }
 

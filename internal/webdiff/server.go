@@ -137,14 +137,16 @@ func serveTyped(b []byte, contentType string) http.HandlerFunc {
 // appear. This is a capability of the renderer contract, not an accommodation
 // for any one format. Nothing about it permits bytes leaving the machine.
 //
-// A renderer may also decode off the main thread: a worker built from a blob:
-// URL of code this origin served, compiling that code's WebAssembly. That is
-// how gltf-scene decodes KTX2 textures and Draco geometry. worker-src blob:
-// and 'wasm-unsafe-eval' permit that and nothing more ('wasm-unsafe-eval'
-// allows WebAssembly compilation, not JavaScript eval). Neither is a way out: a
-// blob: worker runs under this same policy, connect-src included.
+// A renderer may also decode off the main thread, in a worker built from a
+// blob: URL of code this origin served. That is how gltf-scene decodes KTX2
+// textures and Draco geometry. Both decoders compile WebAssembly, and Basis
+// Universal's KTX2 transcoder also builds JavaScript functions at runtime with
+// the Function constructor. worker-src blob: and 'unsafe-eval' (which covers
+// WebAssembly compilation too) permit that. Neither is a way out: code built
+// at runtime and a blob: worker both run under this same policy, connect-src
+// included. The page itself still runs no inline or blob: script.
 func withCSP(next http.Handler) http.Handler {
-	const csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; " +
+	const csp = "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; " +
 		"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; " +
 		"base-uri 'none'; form-action 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
