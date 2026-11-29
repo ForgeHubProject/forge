@@ -16,15 +16,15 @@ import (
 
 // Payload is everything the local page needs to render one file's diff.
 type Payload struct {
-	FilePath   string // repo-relative path being diffed, for display
-	HandlerID  string // e.g. "gltf-scene", shown in the header
-	Mode       string // "diff" (default) or "merge"
-	Compare    string // which two versions these blobs are, for the header (may be "")
-	DiffJSON   []byte // marshaled StructuredDiff
-	RendererJS string // path to the installed renderer bundle
-	Renderer3D string // path to the renderer's optional lazy 3D chunk (may be "")
-	Base       []byte // the base side's blob (may be nil)
-	Head       []byte // the head side's blob (may be nil)
+	FilePath   string            // repo-relative path being diffed, for display
+	HandlerID  string            // e.g. "gltf-scene", shown in the header
+	Mode       string            // "diff" (default) or "merge"
+	Compare    string            // which two versions these blobs are, for the header (may be "")
+	DiffJSON   []byte            // marshaled StructuredDiff
+	RendererJS string            // path to the installed renderer bundle
+	Chunks     map[string]string // the renderer's lazy chunks: name the bundle imports → path (may be empty)
+	Base       []byte            // the base side's blob (may be nil)
+	Head       []byte            // the head side's blob (may be nil)
 
 	// The handler's previews of the same sides (FHR SPEC §7), for a format the
 	// browser cannot draw from its own bytes — OBJ's GLB. Either may be nil;
@@ -82,13 +82,15 @@ func (p Payload) handler() http.Handler {
 		http.ServeFile(w, r, p.RendererJS)
 	})
 
-	// The lite bundle lazy-imports its 3D chunk as a sibling, e.g.
-	// /renderer-gltf-scene-3d.js. Serve it when the handler ships one; without
-	// it, "View in 3D" degrades gracefully in the bundle.
-	if p.Renderer3D != "" {
-		mux.HandleFunc("/renderer-"+p.HandlerID+"-3d.js", func(w http.ResponseWriter, r *http.Request) {
+	// The bundle lazy-imports its chunks as siblings: its 3D chunk
+	// (/renderer-gltf-scene-3d.js), and the decoders that chunk fetches only for
+	// a file that needs one (/renderer-gltf-scene-draco.js). Without a chunk the
+	// bundle degrades gracefully: no "View in 3D", or that one file drawn as an
+	// outline with a banner saying why.
+	for name, path := range p.Chunks {
+		mux.HandleFunc("/"+name, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			http.ServeFile(w, r, p.Renderer3D)
+			http.ServeFile(w, r, path)
 		})
 	}
 
@@ -134,9 +136,19 @@ func serveTyped(b []byte, contentType string) http.HandlerFunc {
 // network (nothing here can) — it only makes embedded imagery silently fail to
 // appear. This is a capability of the renderer contract, not an accommodation
 // for any one format. Nothing about it permits bytes leaving the machine.
+//
+// A renderer may also decode off the main thread, in a worker built from a
+// blob: URL of code this origin served. That is how gltf-scene decodes KTX2
+// textures and Draco geometry. Both decoders compile WebAssembly, and Basis
+// Universal's KTX2 transcoder also builds JavaScript functions at runtime with
+// the Function constructor. worker-src blob: and 'unsafe-eval' (which covers
+// WebAssembly compilation too) permit that. Neither is a way out: code built
+// at runtime and a blob: worker both run under this same policy, connect-src
+// included. The page itself still runs no inline or blob: script.
 func withCSP(next http.Handler) http.Handler {
-	const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-		"img-src 'self' data: blob:; connect-src 'self' data: blob:; base-uri 'none'; form-action 'none'"
+	const csp = "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; " +
+		"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; " +
+		"base-uri 'none'; form-action 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", csp)
 		w.Header().Set("X-Content-Type-Options", "nosniff")

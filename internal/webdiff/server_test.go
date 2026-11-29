@@ -110,6 +110,27 @@ func TestCSPHeaderPresent(t *testing.T) {
 	}
 }
 
+// gltf-scene's KTX2 and Draco decoders run in workers built from blob: URLs,
+// compile WebAssembly there, and (Basis Universal's KTX2 transcoder) build
+// functions with the Function constructor. Under `script-src 'self'` alone the
+// browser refuses the worker, and the 3D view never finishes loading. Allowing
+// them must not allow inline or blob: scripts on the page itself.
+func TestCSPAllowsDecoderWorkers(t *testing.T) {
+	p := newTestPayload(t)
+	csp := doGet(t, withCSP(p.handler()), "/").Header.Get("Content-Security-Policy")
+	directives := map[string]string{}
+	for _, d := range strings.Split(csp, ";") {
+		name, value, _ := strings.Cut(strings.TrimSpace(d), " ")
+		directives[name] = value
+	}
+	if got := directives["worker-src"]; got != "blob:" {
+		t.Errorf("worker-src = %q, want %q", got, "blob:")
+	}
+	if got := directives["script-src"]; got != "'self' 'unsafe-eval'" {
+		t.Errorf("script-src = %q, want %q", got, "'self' 'unsafe-eval'")
+	}
+}
+
 // The page must tell the renderer how big each side actually is. A placeholder
 // size is not a harmless stub: a renderer deciding whether it can afford to hold
 // both versions in memory reads this number, and one that treats a non-positive
@@ -185,31 +206,43 @@ func TestNilBlob404(t *testing.T) {
 	}
 }
 
-func TestServes3DChunkWhenPresent(t *testing.T) {
+// Each installed chunk is served where the bundle imports it from: beside
+// /renderer.js, under its published name.
+func TestServesChunksWhenPresent(t *testing.T) {
 	p := newTestPayload(t) // HandlerID == "gltf-scene"
 	dir := t.TempDir()
-	chunk := filepath.Join(dir, "gltf-scene-3d.js")
-	if err := os.WriteFile(chunk, []byte("export default { mount3d(){} };\n"), 0644); err != nil {
-		t.Fatal(err)
+	p.Chunks = map[string]string{}
+	for _, chunk := range []string{"3d", "ktx2", "draco"} {
+		path := filepath.Join(dir, "gltf-scene-"+chunk+".js")
+		if err := os.WriteFile(path, []byte("export default { chunk: \""+chunk+"\" };\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		p.Chunks["renderer-gltf-scene-"+chunk+".js"] = path
 	}
-	p.Renderer3D = chunk
 	h := withCSP(p.handler())
 
-	resp := doGet(t, h, "/renderer-gltf-scene-3d.js")
-	if resp.StatusCode != 200 {
-		t.Fatalf("3D chunk status = %d, want 200", resp.StatusCode)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "mount3d") {
-		t.Fatalf("3D chunk body not served; got %q", string(body))
+	for _, chunk := range []string{"3d", "ktx2", "draco"} {
+		resp := doGet(t, h, "/renderer-gltf-scene-"+chunk+".js")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s chunk status = %d, want 200", chunk, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+			t.Errorf("%s chunk Content-Type = %q, want text/javascript (a module import needs it)", chunk, ct)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(body), `chunk: "`+chunk+`"`) {
+			t.Fatalf("%s chunk: wrong body served: %q", chunk, string(body))
+		}
 	}
 }
 
-func TestNo3DChunkRouteWhenAbsent(t *testing.T) {
-	p := newTestPayload(t) // Renderer3D == ""
+func TestNoChunkRoutesWhenAbsent(t *testing.T) {
+	p := newTestPayload(t) // no Chunks
 	h := withCSP(p.handler())
-	if resp := doGet(t, h, "/renderer-gltf-scene-3d.js"); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 with no 3D chunk, got %d", resp.StatusCode)
+	for _, chunk := range []string{"3d", "ktx2", "draco"} {
+		if resp := doGet(t, h, "/renderer-gltf-scene-"+chunk+".js"); resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 with no %s chunk, got %d", chunk, resp.StatusCode)
+		}
 	}
 }
 

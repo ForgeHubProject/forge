@@ -1008,7 +1008,7 @@ func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head 
 		Compare:    fmt.Sprintf("%s → %s", base, head),
 		DiffJSON:   diffJSON,
 		RendererJS: rendererPath,
-		Renderer3D: fhr.InstalledRenderer3D(fc.HandlerID),
+		Chunks:     fhr.InstalledRendererChunks(fc.HandlerID),
 		Base:       fc.Base,
 		Head:       fc.Head,
 	}
