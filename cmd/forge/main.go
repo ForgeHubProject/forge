@@ -2451,13 +2451,3 @@ func pushCmd() *cobra.Command {
 func pullCmd() *cobra.Command {
 	return gitPassthrough("pull", "Pull from remote (delegates to git)")
 }
-
-func delegateToGit(sub string) func(*cobra.Command, []string) error {
-	return func(_ *cobra.Command, args []string) error {
-		c := exec.Command("git", append([]string{sub}, args...)...)
-		c.Stdin = os.Stdin
-		c.Stdout = os.Stdout
-		c.Stderr = os.Stderr
-		return c.Run()
-	}
-}

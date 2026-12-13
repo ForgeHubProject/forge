@@ -1,6 +1,7 @@
 package fhr
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +29,7 @@ func fakeTranscoder(t *testing.T, caps string) (bin, log string) {
 
 func TestImporterExporterOnlyWhenDeclared(t *testing.T) {
 	bin, _ := fakeTranscoder(t, `{"semanticCompare":true,"import":true}`)
-	h := NewSubprocessHandler(nil, bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
+	h := NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
 	if _, ok := h.Importer(); !ok {
 		t.Error("a binary declaring import must offer an Importer")
 	}
@@ -37,7 +38,7 @@ func TestImporterExporterOnlyWhenDeclared(t *testing.T) {
 	}
 
 	bin, _ = fakeTranscoder(t, `{"semanticCompare":true}`)
-	h = NewSubprocessHandler(nil, bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
+	h = NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
 	if _, ok := h.Importer(); ok {
 		t.Error("no declaration, no Importer")
 	}
@@ -45,7 +46,7 @@ func TestImporterExporterOnlyWhenDeclared(t *testing.T) {
 
 func TestImportAndExportSpeakTheProtocol(t *testing.T) {
 	bin, log := fakeTranscoder(t, `{"import":true,"export":true}`)
-	h := NewSubprocessHandler(nil, bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
+	h := NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "x", Formats: []string{".x"}})
 
 	imp, _ := h.Importer()
 	out, err := imp.Import([]byte("abc"))

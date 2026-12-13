@@ -2,6 +2,7 @@ package fhr
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,7 +49,7 @@ func calls(t *testing.T, log string) []string {
 // and its info is asked once however many times the previewer is wanted.
 func TestPreviewerWhenDeclared(t *testing.T) {
 	bin, log := fakePreviewHandler(t, "model/gltf-binary")
-	h := NewSubprocessHandler(nil, bin, InstalledMeta{ID: "obj", Formats: []string{".obj"}})
+	h := NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "obj", Formats: []string{".obj"}})
 
 	var provider handler.PreviewerProvider = h
 	p, ok := provider.Previewer()
@@ -77,7 +78,7 @@ func TestPreviewerWhenDeclared(t *testing.T) {
 // that exists would answer an undeclared call with "unknown subcommand".
 func TestNoPreviewerWhenUndeclared(t *testing.T) {
 	bin, log := fakePreviewHandler(t, "")
-	h := NewSubprocessHandler(nil, bin, InstalledMeta{ID: "obj", Formats: []string{".obj"}})
+	h := NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "obj", Formats: []string{".obj"}})
 	if _, ok := h.Previewer(); ok {
 		t.Fatal("a binary that declares no preview must not offer a Previewer")
 	}
@@ -93,7 +94,7 @@ func TestNoPreviewerWithoutInfo(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"unknown subcommand: $1\" >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h := NewSubprocessHandler(nil, bin, InstalledMeta{ID: "old", Formats: []string{".old"}})
+	h := NewSubprocessHandler(context.Background(), bin, InstalledMeta{ID: "old", Formats: []string{".old"}})
 	if _, ok := h.Previewer(); ok {
 		t.Fatal("a binary without info must not offer a Previewer")
 	}
