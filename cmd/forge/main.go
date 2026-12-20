@@ -94,8 +94,34 @@ func rootCmd() *cobra.Command {
 		// Identity and git options live in git's config — the single source of
 		// truth forge reads through (issue #30). No forge-side config store.
 		gitPassthrough("config", "Get and set repository or global options (delegates to git)"),
+		completionCmd(),
 	)
 	return root
+}
+
+// ── forge completion ───────────────────────────────────────────────────────────────────────────────────
+//
+// Generate shell completions for forge.
+//
+//	forge completion bash > ~/.bash_completion.d/forge
+//	forge completion zsh > ~/.zsh/complete/_forge
+//
+func completionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "completion [bash|zsh]",
+		Short: "Generate shell completions for forge",
+		Args:  cobra.ExactArgs(1),
+		ValidArgs: []string{"bash", "zsh"},
+		RunE: func(_ *cobra.Command, args []string) error {
+			switch args[0] {
+			case "bash":
+				return rootCmd().GenBashCompletion(os.Stdout)
+			case "zsh":
+				return rootCmd().GenZshCompletion(os.Stdout)
+			}
+			return fmt.Errorf("unknown shell: %s", args[0])
+		},
+	}
 }
 
 // ── forge init ──────────────────────────────────────────────────────────────────────────────────────

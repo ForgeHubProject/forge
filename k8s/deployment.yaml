@@ -1,0 +1,176 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forge
+  labels:
+    app: forge
+    format-aware: "true"
+    "git, but for everything": "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: forge
+  template:
+    metadata:
+      labels:
+        app: forge
+    spec:
+      containers:
+        - name: forge
+          image: docker.io/touficmajdalani/forgehub:latest
+          imagePullPolicy: IfNotPresent
+          # If building from source, use:
+          # image: ghcr.io/forgehubproject/forgehub:latest
+          # ports:
+          #   - containerPort: 3001
+          #   - containerPort: 2222
+          env:
+            - name: DATABASE_URL
+              value: "file:/data/forgehub.db"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: forge-secrets
+                  key: jwt-secret
+            - name: PORT
+              value: "3001"
+            - name: GIT_STORAGE_ROOT
+              value: "/data/git-storage"
+            - name: FORGEHUB_CI_ROOT
+              value: "/ci"
+            - name: FORGEHUB_SSH_PORT
+              value: "2222"
+            - name: FORGEHUB_SSH_PUBLIC_PORT
+              value: "22"
+            - name: FORGEHUB_SSH_HOST
+              value: ""
+            - name: FORGEHUB_REGISTRATION
+              value: "open"
+            - name: PUBLIC_URL
+              value: "https://forgehubcode.com"
+            - name: FORGEHUB_LFS
+              value: "off"
+            - name: FORGEHUB_LFS_MAX_OBJECT_BYTES
+              value: "10485760"
+            - name: FORGEHUB_LFS_QUOTA_BYTES
+              value: "1073741824"
+            - name: FORGEHUB_HANDLER_MAX_BYTES
+              value: "10485760"
+            - name: FORGEHUB_RAWBLOB_MAX_BYTES
+              value: "10485760"
+          ports:
+            - containerPort: 3001
+              name: http
+            - containerPort: 2222
+              name: ssh
+          # Resources for production scale
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          # Volume for persistent data (SQLite DB + bare repos)
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: git-storage
+              mountPath: /data/git-storage
+            - name: ci
+              mountPath: /ci
+      # Use a restart policy that's appropriate
+      restartPolicy: Always
+      # Volumes for persistent storage
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: forge-data-pvc
+        - name: git-storage
+          persistentVolumeClaim:
+            claimName: forge-git-pvc
+        - name: ci
+          persistentVolumeClaim:
+            claimName: forge-ci-pvc
+---
+# Service to expose the Forge API
+apiVersion: v1
+kind: Service
+metadata:
+  name: forge-service
+  labels:
+    app: forge
+spec:
+  type: LoadBalancer
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 3001
+    - name: ssh
+      protocol: TCP
+      port: 2222
+      targetPort: 2222
+  selector:
+    app: forge
+---
+# ConfigMap for environment configuration (can be mounted or used as env source)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: forge-config
+  labels:
+    app: forge
+data:
+  PUBLIC_URL: "https://forgehubcode.com"
+  FORGEHUB_SSH_HOST: ""
+  FORGEHUB_REGISTRATION: "open"
+  FORGEHUB_LFS: "off"
+  FORGEHUB_LFS_MAX_OBJECT_BYTES: "10485760"
+  FORGEHUB_LFS_QUOTA_BYTES: "1073741824"
+  FORGEHUB_HANDLER_MAX_BYTES: "10485760"
+  FORGEHUB_RAWBLOB_MAX_BYTES: "10485760"
+---
+# Persistent Volume Claims for data persistence
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forge-data-pvc
+  labels:
+    app: forge
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forge-git-pvc
+  labels:
+    app: forge
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forge-ci-pvc
+  labels:
+    app: forge
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 20Gi
