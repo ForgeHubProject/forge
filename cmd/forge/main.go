@@ -538,11 +538,11 @@ func buildCloneOptions(rawURL, token, sshKeyPath, sshPassword string) (*gogit.Cl
 	opts := &gogit.CloneOptions{URL: rawURL}
 
 	if isSSHURL(rawURL) {
-		if agent, err := gogitssh.NewSSHAgentAuth("git"); err == nil {
+		if agent, err := gogitssh.NewSSHAgentAuth(sshUser(rawURL)); err == nil {
 			opts.Auth = agent
 			return opts, nil
 		}
-		keys, err := gogitssh.NewPublicKeysFromFile("git", sshKeyPath, sshPassword)
+		keys, err := gogitssh.NewPublicKeysFromFile(sshUser(rawURL), sshKeyPath, sshPassword)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"SSH agent unavailable and could not load key %s: %w\n"+
@@ -781,12 +781,18 @@ func forgeHubErrorMessage(body []byte, status int) string {
 	return fmt.Sprintf("unexpected status %d", status)
 }
 
+// isSSHURL: ssh:// or scp-style user@host:path, whatever the user (ForgeHub uses forge@).
 func isSSHURL(rawURL string) bool {
-	if strings.HasPrefix(rawURL, "git@") {
-		return true
+	ep, err := transport.NewEndpoint(rawURL)
+	return err == nil && ep.Protocol == "ssh"
+}
+
+// sshUser is the account the URL names; ForgeHub's default when it names none.
+func sshUser(rawURL string) string {
+	if ep, err := transport.NewEndpoint(rawURL); err == nil && ep.User != "" {
+		return ep.User
 	}
-	u, err := url.Parse(rawURL)
-	return err == nil && u.Scheme == "ssh"
+	return "forge"
 }
 
 func defaultSSHKey() string {
