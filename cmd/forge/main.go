@@ -985,26 +985,38 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 
 // diffFileWeb computes the semantic diff locally and serves it to a loopback
 // browser page rendered by the format's FHR renderer bundle (SPEC-RENDERING §3b).
+// forge diff --web and forge show --web both end here.
 func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool) error {
-	fc, err := forgerepo.CompareFile(context.Background(), repoDir, reg, path, base, head)
+	payload, err := webDiffPayload(repoDir, reg, path, base, head)
 	if err != nil {
 		return err
 	}
+	return webdiff.Serve(payload, openBrowser)
+}
+
+// webDiffPayload computes one file's semantic diff between two sources and
+// gathers everything the loopback page serves. A side that lacks the file is
+// left nil, which the page serves as absent: wholly added or wholly removed.
+func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source) (webdiff.Payload, error) {
+	fc, err := forgerepo.CompareFile(context.Background(), repoDir, reg, path, base, head)
+	if err != nil {
+		return webdiff.Payload{}, err
+	}
 	if !fc.Semantic {
-		return fmt.Errorf("--web needs a semantic handler; %s has none — use plain: forge diff %s", path, path)
+		return webdiff.Payload{}, fmt.Errorf("--web needs a semantic handler; %s has none — drop --web for git's text diff", path)
 	}
 	if !fc.BaseFound && !fc.HeadFound {
-		return fmt.Errorf("%s is not in %s or %s", path, base, head)
+		return webdiff.Payload{}, fmt.Errorf("%s is not in %s or %s", path, base, head)
 	}
 
 	diffJSON, err := json.Marshal(fc.Diff)
 	if err != nil {
-		return fmt.Errorf("encoding diff: %w", err)
+		return webdiff.Payload{}, fmt.Errorf("encoding diff: %w", err)
 	}
 
 	rendererPath, err := ensureRenderer(fc.HandlerID)
 	if err != nil {
-		return err
+		return webdiff.Payload{}, err
 	}
 
 	payload := webdiff.Payload{
@@ -1019,7 +1031,7 @@ func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head 
 		Head:       fc.Head,
 	}
 	addPreviews(&payload, reg, path)
-	return webdiff.Serve(payload, openBrowser)
+	return payload, nil
 }
 
 // addPreviews asks the file's handler for its previews of both sides, when it
