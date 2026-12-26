@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/forgehubproject/forge/internal/handler"
 	"github.com/forgehubproject/forge/internal/lfstest"
+	gogit "github.com/go-git/go-git/v5"
 	"github.com/spf13/cobra"
 )
 
@@ -202,4 +204,241 @@ func TestMergetoolMergesTheGitLFSFilesOfAConflict(t *testing.T) {
 	if got := lfstest.Git(t, work, "show", ":model.unit"); got != lfstest.Pointer("merged") {
 		t.Fatalf("git add should store the merged file in Git LFS, the index holds %q", got)
 	}
+}
+
+// ── forge#68: forge clone gets Git LFS files; forge lfs is git lfs ──────────
+
+// newLFSRemote is a remote keeping .bin files in Git LFS: big.bin is "v1" then
+// "version 2", next to a plain file.
+func newLFSRemote(t *testing.T) (remote, work string) {
+	t.Helper()
+	lfstest.Setup(t)
+	return lfstest.Remote(t, "*.bin",
+		map[string]string{"big.bin": "v1", "notes.txt": "notes\n"},
+		map[string]string{"big.bin": "version 2", "art/small.bin": "abc"})
+}
+
+func forgeClone(t *testing.T, remote string) (dest, out string) {
+	t.Helper()
+	dest = filepath.Join(t.TempDir(), "clone")
+	out, err := runForge(t, cloneCmd(), remote, dest)
+	if err != nil {
+		t.Fatalf("forge clone: %v\n%s", err, out)
+	}
+	return dest, out
+}
+
+func readT(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// forge clone ends where git clone does: the files, not their pointers, a clean
+// status, and a clone git-lfs has set up — later pulls and checkouts keep the
+// files as files.
+func TestCloneChecksOutGitLFSFilesAsGitCloneDoes(t *testing.T) {
+	remote, work := newLFSRemote(t)
+	dest, out := forgeClone(t, remote)
+	mustNotContain(t, out, "Git LFS")
+
+	gitClone := lfstest.Clone(t, remote)
+	for _, p := range []string{"big.bin", "art/small.bin", "notes.txt", ".gitattributes"} {
+		if got, want := readT(t, filepath.Join(dest, p)), readT(t, filepath.Join(gitClone, p)); got != want {
+			t.Errorf("%s: forge clone has %q, git clone %q", p, got, want)
+		}
+	}
+	if got := readT(t, filepath.Join(dest, "big.bin")); got != "version 2" {
+		t.Fatalf("big.bin is %q", got)
+	}
+	if st := lfstest.Git(t, dest, "status", "--porcelain"); st != "" {
+		t.Fatalf("the clone should be clean, status:\n%s", st)
+	}
+	if _, err := os.Stat(filepath.Join(dest, ".git", "hooks", "pre-push")); err != nil {
+		t.Fatalf("git-lfs's pre-push hook, which uploads LFS files on push, is missing: %v", err)
+	}
+
+	lfstest.Write(t, filepath.Join(work, "big.bin"), "version 3")
+	lfstest.Git(t, work, "commit", "--quiet", "-am", "three")
+	lfstest.Git(t, work, "push", "--quiet", "origin", "main")
+	t.Chdir(dest)
+	if out, err := runForge(t, pullCmd(), "--quiet"); err != nil {
+		t.Fatalf("forge pull: %v\n%s", err, out)
+	}
+	if got := readT(t, "big.bin"); got != "version 3" {
+		t.Fatalf("after forge pull big.bin is %q", got)
+	}
+	if out, err := runForge(t, checkoutCmdT(), "--quiet", "HEAD~2"); err != nil {
+		t.Fatalf("forge checkout: %v\n%s", err, out)
+	}
+	if got := readT(t, "big.bin"); got != "v1" {
+		t.Fatalf("after forge checkout big.bin is %q", got)
+	}
+}
+
+// checkoutCmdT is forge checkout, standing alone: a subcommand's Execute runs
+// the root command, with the test binary's own arguments.
+func checkoutCmdT() *cobra.Command { return gitPassthrough("checkout", "") }
+
+func TestCloneHonoursGitLFSSkipSmudge(t *testing.T) {
+	remote, _ := newLFSRemote(t)
+	t.Setenv("GIT_LFS_SKIP_SMUDGE", "1")
+	dest, out := forgeClone(t, remote)
+
+	if got := readT(t, filepath.Join(dest, "big.bin")); got != lfstest.Pointer("version 2") {
+		t.Fatalf("big.bin should be left a pointer, is %q", got)
+	}
+	mustContain(t, out, "2 files in this repository are kept in Git LFS (12 B in all)", "GIT_LFS_SKIP_SMUDGE is set", "forge lfs pull")
+
+	t.Setenv("GIT_LFS_SKIP_SMUDGE", "")
+	t.Chdir(dest)
+	if out, err := runForge(t, lfsCmdT(), "pull"); err != nil {
+		t.Fatalf("forge lfs pull: %v\n%s", err, out)
+	}
+	if got := readT(t, "big.bin"); got != "version 2" {
+		t.Fatalf("after forge lfs pull big.bin is %q", got)
+	}
+}
+
+func lfsCmdT() *cobra.Command { return gitPassthrough("lfs", "") }
+
+// Without git-lfs the clone still succeeds, and says what is missing and how to
+// get it.
+func TestCloneWithoutGitLFSSaysWhatIsMissing(t *testing.T) {
+	remote, _ := newLFSRemote(t)
+	lfstest.HideLFS(t)
+	dest, out := forgeClone(t, remote)
+
+	if got := readT(t, filepath.Join(dest, "big.bin")); got != lfstest.Pointer("version 2") {
+		t.Fatalf("big.bin is %q", got)
+	}
+	if got := readT(t, filepath.Join(dest, "notes.txt")); got != "notes\n" {
+		t.Fatalf("notes.txt is %q", got)
+	}
+	mustContain(t, out, "2 files in this repository are kept in Git LFS (12 B in all)", "git-lfs is not installed",
+		"https://git-lfs.com", "git lfs install", "forge lfs pull")
+}
+
+// git-lfs installed but never set up for git leaves pointers in git clone too;
+// forge says how to set it up.
+func TestCloneWithGitLFSNotSetUpSaysHowToSetItUp(t *testing.T) {
+	remote, _ := newLFSRemote(t)
+	lfstest.Git(t, t.TempDir(), "lfs", "uninstall", "--skip-repo")
+	dest, out := forgeClone(t, remote)
+
+	if got := readT(t, filepath.Join(dest, "big.bin")); got != lfstest.Pointer("version 2") {
+		t.Fatalf("big.bin is %q", got)
+	}
+	mustContain(t, out, "git-lfs is installed but not set up", "git lfs install", "forge lfs pull")
+}
+
+func TestCloneOfARepositoryWithoutGitLFSSaysNothingAboutIt(t *testing.T) {
+	lfstest.Setup(t)
+	remote, _ := lfstest.Remote(t, "*.bin", map[string]string{"notes.txt": "notes\n"})
+	dest, out := forgeClone(t, remote)
+	if got := readT(t, filepath.Join(dest, "notes.txt")); got != "notes\n" {
+		t.Fatalf("notes.txt is %q", got)
+	}
+	mustNotContain(t, out, "Git LFS", "git-lfs")
+}
+
+// A clone from a relative path records the repository's absolute path, as git
+// clone does, so git and git-lfs find it again from inside the clone.
+func TestCloneFromARelativePathRecordsTheAbsolutePath(t *testing.T) {
+	remote, _ := newLFSRemote(t)
+	t.Chdir(filepath.Dir(remote))
+	dest, _ := forgeClone(t, filepath.Base(remote))
+	if got := strings.TrimSpace(lfstest.Git(t, dest, "remote", "get-url", "origin")); got != remote {
+		t.Fatalf("origin is %q, want %q", got, remote)
+	}
+	if got := readT(t, filepath.Join(dest, "big.bin")); got != "version 2" {
+		t.Fatalf("big.bin is %q", got)
+	}
+}
+
+// A token given to forge clone reaches git-lfs for the clone's own server only,
+// through the environment, and is not saved.
+func TestLFSCloneEnvOffersTheCloneCredentialToItsServerOnly(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	opts, err := buildCloneOptions("https://forge.example.com:8443/team/repo.git", "secret-token", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := strings.Join(lfsCloneEnv("https://forge.example.com:8443/team/repo.git", opts, "", false), "\n")
+	mustContain(t, env,
+		"GIT_CONFIG_KEY_1=credential.https://forge.example.com:8443.helper\nGIT_CONFIG_VALUE_1=\n",
+		"GIT_CONFIG_KEY_2=credential.https://forge.example.com:8443.helper\nGIT_CONFIG_VALUE_2=!f()",
+		"GIT_CONFIG_COUNT=3",
+		"FORGE_CLONE_USERNAME=x-token", "FORGE_CLONE_PASSWORD=secret-token")
+	// The helper's command names the variables, never the token.
+	for _, line := range strings.Split(env, "\n") {
+		if strings.HasPrefix(line, "GIT_CONFIG_") && strings.Contains(line, "secret-token") {
+			t.Fatalf("the token is in the helper's configuration: %s", line)
+		}
+	}
+
+	// What git runs for the helper answers a get, and stores nothing.
+	var helper string
+	for _, line := range strings.Split(env, "\n") {
+		if v, ok := strings.CutPrefix(line, "GIT_CONFIG_VALUE_2=!"); ok {
+			helper = v
+		}
+	}
+	for verb, want := range map[string]string{"get": "username=x-token\npassword=secret-token\n", "store": ""} {
+		c := exec.Command("sh", "-c", helper+" "+verb)
+		c.Env = append(os.Environ(), "FORGE_CLONE_USERNAME=x-token", "FORGE_CLONE_PASSWORD=secret-token")
+		got, err := c.Output()
+		if err != nil || string(got) != want {
+			t.Fatalf("helper %s: %q, %v", verb, got, err)
+		}
+	}
+
+	ssh := lfsCloneEnv("git@forge.example.com:team/repo.git", &gogit.CloneOptions{}, "/keys/it's mine", true)
+	if strings.Join(ssh, "\n") != `GIT_SSH_COMMAND=ssh -o IdentitiesOnly=yes -i '/keys/it'\''s mine'` {
+		t.Fatalf("ssh env = %q", ssh)
+	}
+}
+
+// forge lfs is git lfs, exit status included; so is every pass-through, with no
+// cobra error line or usage text after git's own message.
+func TestPassthroughsExitWithGitsStatus(t *testing.T) {
+	lfstest.Setup(t)
+	t.Chdir(t.TempDir())
+	lfstest.Git(t, ".", "init", "--quiet")
+
+	gitStatus := func(args ...string) int {
+		err := exec.Command("git", args...).Run()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		return 0
+	}
+	for _, args := range [][]string{{"lfs", "version"}, {"lfs", "no-such-command"}, {"branch", "-d", "no-such-branch"}} {
+		out, err := runForge(t, gitPassthrough(args[0], ""), args[1:]...)
+		want := gitStatus(args...)
+		var got exitStatus
+		switch {
+		case want == 0 && err != nil:
+			t.Errorf("forge %v: %v", args, err)
+		case want != 0 && (!errors.As(err, &got) || int(got) != want):
+			t.Errorf("forge %v: exit %v, git exits %d", args, err, want)
+		}
+		mustNotContain(t, out, "Error: exit status", "Usage:")
+	}
+}
+
+func TestRootHasLFSPassthrough(t *testing.T) {
+	for _, c := range rootCmd().Commands() {
+		if c.Name() == "lfs" {
+			if !c.DisableFlagParsing {
+				t.Fatal("lfs must forward all flags to git lfs (DisableFlagParsing)")
+			}
+			return
+		}
+	}
+	t.Fatal("rootCmd should register a `lfs` git pass-through")
 }
