@@ -234,7 +234,8 @@ forge show HEAD
 ```
 
 A file one side does not have arrives at the handler as an empty blob, which is
-what "wholly added" and "wholly removed" mean. `--web` takes the same revisions.
+what "wholly added" and "wholly removed" mean. `--web` takes the same revisions,
+on `forge diff` and on `forge show`.
 
 ---
 
@@ -268,6 +269,10 @@ The page takes revisions too — `forge diff --web <base> <head> <file>` renders
 historical change — and its header names which two versions are on screen, so a
 rendered page never leaves you guessing whether you are looking at uncommitted
 work or at a commit.
+
+`forge show --web <revision> -- <file>` renders what one commit did to one file,
+against its first parent. In a root commit the file is wholly added: the one
+change `forge diff` has no base revision to name.
 
 ---
 
