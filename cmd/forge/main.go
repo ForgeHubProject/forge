@@ -912,6 +912,9 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The arguments were fine; a file that cannot be compared now — one Git LFS
+	// cannot get, say — is not a usage error, and usage text would bury why.
+	cmd.SilenceUsage = true
 
 	if web, _ := cmd.Flags().GetBool("web"); web {
 		if len(paths) != 1 {
@@ -1478,24 +1481,33 @@ func promptConfirm(prompt string) bool {
 	return a == "" || a == "y"
 }
 
-func runSemanticMergeFromIndex(path string, h handler.ForgeHandler) error {
-	readStage := func(stage int) ([]byte, error) {
-		data, err := exec.Command("git", "show", fmt.Sprintf(":%d:%s", stage, path)).Output()
-		if err != nil {
-			return nil, fmt.Errorf("git show :%d:%s: %w", stage, path, err)
-		}
-		return data, nil
-	}
+// mergeSides names the index's three stages the way the merge tool shows them,
+// for messages about one of them.
+var mergeSides = map[int]string{1: "the common ancestor", 2: "the current side", 3: "the incoming side"}
 
-	base, err := readStage(1)
+// readStage reads one of an unmerged path's index stages. A Git LFS pointer is
+// swapped for the file it stands for, so a handler merges files, not pointers.
+func readStage(path string, stage int) ([]byte, error) {
+	data, err := exec.Command("git", "show", fmt.Sprintf(":%d:%s", stage, path)).Output()
+	if err != nil {
+		return nil, fmt.Errorf("git show :%d:%s: %w", stage, path, err)
+	}
+	return forgerepo.ResolveLFS(context.Background(), ".", path, path+" on "+mergeSides[stage], data)
+}
+
+func runSemanticMergeFromIndex(path string, h handler.ForgeHandler) error {
+	base, err := readStage(path, 1)
+	if forgerepo.IsLFSUnavailable(err) {
+		return err
+	}
 	if err != nil {
 		base = nil
 	}
-	ours, err := readStage(2)
+	ours, err := readStage(path, 2)
 	if err != nil {
 		return err
 	}
-	theirs, err := readStage(3)
+	theirs, err := readStage(path, 3)
 	if err != nil {
 		return err
 	}
@@ -1575,13 +1587,13 @@ func openInMergeTool(tool, path string) error {
 }
 
 func extractConflictVersions(path string) (localFile, remoteFile string, err error) {
-	localData, err := exec.Command("git", "show", ":2:"+path).Output()
+	localData, err := readStage(path, 2)
 	if err != nil {
-		return "", "", fmt.Errorf("git show :2:%s: %w", path, err)
+		return "", "", err
 	}
-	remoteData, err := exec.Command("git", "show", ":3:"+path).Output()
+	remoteData, err := readStage(path, 3)
 	if err != nil {
-		return "", "", fmt.Errorf("git show :3:%s: %w", path, err)
+		return "", "", err
 	}
 
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -1710,11 +1722,34 @@ func mergeFile(reg *handler.Registry, args []string) (conflicted bool, err error
 		return false, err
 	}
 
+	// git hands a merge driver the blobs it stores, so for a file kept in Git LFS
+	// the three files are pointers. The handler merges the files they stand for,
+	// and the result goes back as a pointer, because git stores what the driver
+	// writes as the merged blob without running the LFS filter over it.
+	inLFS := false
+	for _, side := range []struct {
+		data *[]byte
+		name string
+	}{{&base, "the common ancestor"}, {&ours, "the current side"}, {&theirs, "the incoming side"}} {
+		if _, ok := forgerepo.ParseLFSPointer(*side.data); !ok {
+			continue
+		}
+		inLFS = true
+		if *side.data, err = forgerepo.ResolveLFS(context.Background(), ".", realPath, realPath+" on "+side.name, *side.data); err != nil {
+			return false, err
+		}
+	}
+
 	merged, ci, err := h.Merge(base, ours, theirs)
 	if err != nil {
 		return false, fmt.Errorf("merge failed: %w", err)
 	}
 
+	if inLFS {
+		if merged, err = forgerepo.CleanLFS(context.Background(), ".", realPath, merged); err != nil {
+			return false, fmt.Errorf("storing the merged %s in Git LFS: %w", realPath, err)
+		}
+	}
 	if err := os.WriteFile(oursPath, merged, 0644); err != nil {
 		return false, fmt.Errorf("writing result to %s: %w", oursPath, err)
 	}
