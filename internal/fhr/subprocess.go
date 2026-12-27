@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +74,11 @@ func (h *SubprocessHandler) Match(path string) bool {
 
 // Diff implements handler.ForgeHandler.
 func (h *SubprocessHandler) Diff(base, head handler.Blob) (handler.StructuredDiff, error) {
+	if h.speaksCall() {
+		var diff handler.StructuredDiff
+		_, err := h.call("diff", nil, &diff, false, base, head)
+		return diff, err
+	}
 	inp, _ := json.Marshal(struct {
 		Base string `json:"base"`
 		Head string `json:"head"`
@@ -92,6 +99,20 @@ func (h *SubprocessHandler) Diff(base, head handler.Blob) (handler.StructuredDif
 
 // Merge implements handler.ForgeHandler.
 func (h *SubprocessHandler) Merge(base, ours, theirs handler.Blob) (handler.Blob, *handler.ConflictInfo, error) {
+	if h.speaksCall() {
+		var result struct {
+			Conflicts []handler.SemanticConflict `json:"conflicts,omitempty"`
+		}
+		merged, err := h.call("merge", nil, &result, true, base, ours, theirs)
+		if err != nil {
+			return nil, nil, err
+		}
+		var ci *handler.ConflictInfo
+		if len(result.Conflicts) > 0 {
+			ci = &handler.ConflictInfo{Conflicts: result.Conflicts}
+		}
+		return merged, ci, nil
+	}
 	inp, _ := json.Marshal(struct {
 		Base   string `json:"base"`
 		Ours   string `json:"ours"`
@@ -151,6 +172,9 @@ type subprocessApplier struct{ h *SubprocessHandler }
 func (a subprocessApplier) ApplyChoices(merged, theirs handler.Blob, takePaths []string) (handler.Blob, error) {
 	if takePaths == nil {
 		takePaths = []string{}
+	}
+	if a.h.speaksCall() {
+		return a.h.call("applyChoices", map[string]any{"take": takePaths}, nil, true, merged, theirs)
 	}
 	inp, _ := json.Marshal(struct {
 		Merged string   `json:"merged"`
@@ -221,6 +245,9 @@ func (h *SubprocessHandler) Exporter() (handler.Exporter, bool) {
 type subprocessImporter struct{ h *SubprocessHandler }
 
 func (i subprocessImporter) Import(blob handler.Blob) (handler.Blob, error) {
+	if i.h.speaksCall() {
+		return i.h.call("import", nil, nil, true, blob)
+	}
 	inp, _ := json.Marshal(struct {
 		Blob string `json:"blob"`
 	}{base64.StdEncoding.EncodeToString(blob)})
@@ -231,6 +258,9 @@ func (i subprocessImporter) Import(blob handler.Blob) (handler.Blob, error) {
 type subprocessExporter struct{ h *SubprocessHandler }
 
 func (e subprocessExporter) Export(glb handler.Blob, format string) (handler.Blob, error) {
+	if e.h.speaksCall() {
+		return e.h.call("export", map[string]any{"format": format}, nil, true, glb)
+	}
 	inp, _ := json.Marshal(struct {
 		Blob   string `json:"blob"`
 		Format string `json:"format"`
@@ -266,6 +296,9 @@ type subprocessPreviewer struct {
 func (p subprocessPreviewer) PreviewMediaType() string { return p.mediaType }
 
 func (p subprocessPreviewer) Preview(blob handler.Blob) (handler.Blob, error) {
+	if p.h.speaksCall() {
+		return p.h.call("preview", nil, nil, true, blob)
+	}
 	inp, _ := json.Marshal(struct {
 		Blob string `json:"blob"`
 	}{base64.StdEncoding.EncodeToString(blob)})
@@ -340,21 +373,172 @@ const subprocessWaitDelay = 2 * time.Second
 // for it rather than left behind, which is the difference between a command and
 // a server that keeps answering.
 func runSubprocess(ctx context.Context, binary, subcommand string, stdin []byte) ([]byte, error) {
+	stdout, stderr, err := runProcess(ctx, binary, subcommand, stdin)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w (stderr: %s)",
+			filepath.Base(binary), subcommand, err, bytes.TrimSpace(stderr))
+	}
+	return bytes.TrimSpace(stdout), nil
+}
+
+// runProcess runs one handler call and hands back both streams, whatever its
+// exit status: `call` answers on stdout even when it fails.
+func runProcess(ctx context.Context, binary, subcommand string, stdin []byte) (stdout, stderr []byte, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, binary, subcommand)
 	cmd.Stdin = bytes.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
 	// A killed handler that left a child of its own holding the pipes would
 	// otherwise keep this wait — and a caller shutting down behind it — blocked
 	// on output nobody is going to read.
 	cmd.WaitDelay = subprocessWaitDelay
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w (stderr: %s)",
-			filepath.Base(binary), subcommand, err, bytes.TrimSpace(stderr.Bytes()))
+	err = cmd.Run()
+	return out.Bytes(), errOut.Bytes(), err
+}
+
+// ── the files transport (protocol 1.1) ─────────────────────────────────────────
+
+// speaksCall says whether the binary answers `call` (FHR SPEC §7, protocol
+// 1.1), which names files instead of sending them as base64. A binary that
+// answers no info, or an older protocol, gets the 1.0 subcommands.
+func (h *SubprocessHandler) speaksCall() bool {
+	info := h.declared()
+	return info != nil && protocolAtLeast(info.Protocol, 1, 1)
+}
+
+// protocolAtLeast compares a "major.minor" protocol revision. Anything that
+// does not read as one is 1.0, which is what the spec says it is.
+func protocolAtLeast(v string, major, minor int) bool {
+	ma, mi, _ := strings.Cut(strings.TrimSpace(v), ".")
+	gotMajor, err1 := strconv.Atoi(ma)
+	gotMinor, err2 := strconv.Atoi(mi)
+	if err1 != nil || err2 != nil || gotMajor < 0 || gotMinor < 0 {
+		return false
 	}
-	return bytes.TrimSpace(stdout.Bytes()), nil
+	return gotMajor > major || (gotMajor == major && gotMinor >= minor)
+}
+
+// call makes one `call` request with blobs forge holds in memory. Each goes
+// to a file in a directory of its own, and comes out of the request as a
+// path; an empty blob is the empty path the spec gives it. When the call
+// answers with a blob (withOut), the handler writes it there too, and it is
+// read back. The directory goes when the call is done.
+func (h *SubprocessHandler) call(op string, params map[string]any, result any, withOut bool, blobs ...handler.Blob) (handler.Blob, error) {
+	dir, err := callDir()
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	files := make([]string, len(blobs))
+	for i, b := range blobs {
+		if len(b) == 0 {
+			continue
+		}
+		files[i] = filepath.Join(dir, strconv.Itoa(i))
+		if err := os.WriteFile(files[i], b, 0o600); err != nil {
+			return nil, fmt.Errorf("%s %s: %w", h.id, op, err)
+		}
+	}
+	out := ""
+	if withOut {
+		out = filepath.Join(dir, "out")
+	}
+	if err := h.callFiles(op, params, result, files, out); err != nil {
+		return nil, err
+	}
+	if !withOut {
+		return nil, nil
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s's %s: %w", h.id, op, err)
+	}
+	return b, nil
+}
+
+// callFiles makes one `call` request for files already on disk, and decodes
+// its result into result (when not nil). out, when given, is where the
+// handler writes the blob its answer carries; it is checked to be there, at
+// the length the answer gives.
+func (h *SubprocessHandler) callFiles(op string, params map[string]any, result any, files []string, out string) error {
+	req := map[string]any{"op": op, "files": files}
+	for k, v := range params {
+		req[k] = v
+	}
+	if out != "" {
+		req["out"] = out
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	stdout, stderr, runErr := runProcess(h.ctx, h.binaryPath, "call", body)
+	var resp struct {
+		Result json.RawMessage `json:"result"`
+		Error  string          `json:"error"`
+		Blobs  []int           `json:"blobs"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &resp); err != nil {
+		if runErr != nil {
+			return fmt.Errorf("%s %s: %w (stderr: %s)", filepath.Base(h.binaryPath), op, runErr, bytes.TrimSpace(stderr))
+		}
+		return fmt.Errorf("parsing %s output from %s: %w", op, h.id, err)
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("%s %s: %s", filepath.Base(h.binaryPath), op, resp.Error)
+	}
+	if runErr != nil {
+		return fmt.Errorf("%s %s: %w (stderr: %s)", filepath.Base(h.binaryPath), op, runErr, bytes.TrimSpace(stderr))
+	}
+	if result != nil {
+		if err := json.Unmarshal(resp.Result, result); err != nil {
+			return fmt.Errorf("parsing %s output from %s: %w", op, h.id, err)
+		}
+	}
+	if out == "" {
+		return nil
+	}
+	st, err := os.Stat(out)
+	if err != nil {
+		return fmt.Errorf("%s %s wrote no file: %w", h.id, op, err)
+	}
+	if len(resp.Blobs) != 1 || int64(resp.Blobs[0]) != st.Size() {
+		return fmt.Errorf("%s %s says it wrote %v bytes, and the file holds %d", h.id, op, resp.Blobs, st.Size())
+	}
+	return nil
+}
+
+// callStaleAfter is how old a call's directory must be before another call
+// takes it for one a killed forge left behind.
+const callStaleAfter = 24 * time.Hour
+
+// callDir makes a directory for one call's files, under CallTempRoot.
+func callDir() (string, error) {
+	root := CallTempRoot()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("making %s: %w", root, err)
+	}
+	if old, _ := filepath.Glob(filepath.Join(root, "call-*")); len(old) > 0 {
+		for _, d := range old {
+			if st, err := os.Stat(d); err == nil && time.Since(st.ModTime()) > callStaleAfter {
+				_ = os.RemoveAll(d)
+			}
+		}
+	}
+	return os.MkdirTemp(root, "call-")
+}
+
+// CallTempRoot is where forge puts the files it hands a handler: forge's own
+// directory in the user's cache, not the system's temporary directory, which
+// is often kept in memory (tmpfs) and so would hold a large model in RAM after
+// all.
+func CallTempRoot() string {
+	if d, err := os.UserCacheDir(); err == nil {
+		return filepath.Join(d, "forge", "tmp")
+	}
+	return filepath.Join(os.TempDir(), "forge")
 }
