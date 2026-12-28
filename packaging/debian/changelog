@@ -1,3 +1,18 @@
+forge (1.1.0-1) noble; urgency=medium
+
+  * New upstream release 1.1.0:
+    - Diffs, history and merges read files kept in Git LFS, not their
+      pointers; forge clone downloads them as git clone does; forge lfs
+      passes through to git lfs.
+    - forge show --web shows one commit's change to one file in the browser.
+    - Handlers that speak FHR protocol 1.1 get files by path instead of
+      base64, which takes far less memory for large files.
+    - forge convert, 3D previews of OBJ in diff --web, and compressed glTF
+      (KTX2, Draco) in diff --web.
+  * Recommend git-lfs.
+
+ -- Yakup Atahanov <yakup.atahanow.b@gmail.com>  Mon, 28 Dec 2026 15:48:07 +0000
+
 forge (1.0.1-1) noble; urgency=medium
 
   * New upstream release 1.0.1: the git merge driver (forge merge-file) now
