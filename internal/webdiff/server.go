@@ -26,11 +26,44 @@ type Payload struct {
 	Base       []byte            // the base side's blob (may be nil)
 	Head       []byte            // the head side's blob (may be nil)
 
+	// A side kept in a file instead, when the handler read files (forgerepo's
+	// FileComparison): served straight from disk, so a large model is never
+	// held in memory. A file, when set, wins over the bytes; "" is none.
+	BaseFile, HeadFile string
+
 	// The handler's previews of the same sides (FHR SPEC §7), for a format the
 	// browser cannot draw from its own bytes — OBJ's GLB. Either may be nil;
 	// PreviewType is their media type, "" when there are none.
 	PreviewType              string
 	PreviewBase, PreviewHead []byte
+	// The previews as files, likewise.
+	PreviewBaseFile, PreviewHeadFile string
+}
+
+// source is one byte source the page serves: a file on disk when path is
+// set, else bytes held in memory, nil being none.
+type source struct {
+	bytes []byte
+	path  string
+}
+
+func (p Payload) base() source        { return source{p.Base, p.BaseFile} }
+func (p Payload) head() source        { return source{p.Head, p.HeadFile} }
+func (p Payload) previewBase() source { return source{p.PreviewBase, p.PreviewBaseFile} }
+func (p Payload) previewHead() source { return source{p.PreviewHead, p.PreviewHeadFile} }
+
+func (s source) present() bool { return s.path != "" || s.bytes != nil }
+
+// size is the source's length in bytes, 0 for none or a file gone missing.
+func (s source) size() int64 {
+	if s.path == "" {
+		return int64(len(s.bytes))
+	}
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return 0
+	}
+	return st.Size()
 }
 
 // Serve starts the loopback server, prints the URL, tries to open a browser,
@@ -99,28 +132,46 @@ func (p Payload) handler() http.Handler {
 		_, _ = w.Write(p.DiffJSON)
 	})
 
-	mux.HandleFunc("/blob/base", serveBlob(p.Base))
-	mux.HandleFunc("/blob/head", serveBlob(p.Head))
+	mux.HandleFunc("/blob/base", serveBlob(p.base()))
+	mux.HandleFunc("/blob/head", serveBlob(p.head()))
 	if p.PreviewType != "" {
-		mux.HandleFunc("/preview/base", serveTyped(p.PreviewBase, p.PreviewType))
-		mux.HandleFunc("/preview/head", serveTyped(p.PreviewHead, p.PreviewType))
+		mux.HandleFunc("/preview/base", serveTyped(p.previewBase(), p.PreviewType))
+		mux.HandleFunc("/preview/head", serveTyped(p.previewHead(), p.PreviewType))
 	}
 
 	return mux
 }
 
-func serveBlob(b []byte) http.HandlerFunc {
-	return serveTyped(b, "application/octet-stream")
+func serveBlob(s source) http.HandlerFunc {
+	return serveTyped(s, "application/octet-stream")
 }
 
-func serveTyped(b []byte, contentType string) http.HandlerFunc {
+// serveTyped serves one source. A file is served from disk with
+// http.ServeContent, which answers range requests, so a renderer can read a
+// large model in parts.
+func serveTyped(s source, contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if b == nil {
+		if !s.present() {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
-		_, _ = w.Write(b)
+		if s.path == "" {
+			_, _ = w.Write(s.bytes)
+			return
+		}
+		f, err := os.Open(s.path)
+		if err != nil {
+			http.Error(w, "this side's file is gone: "+err.Error(), http.StatusGone)
+			return
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.ServeContent(w, r, "", st.ModTime(), f)
 	}
 }
 

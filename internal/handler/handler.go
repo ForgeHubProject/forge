@@ -103,6 +103,24 @@ type Previewer interface {
 	Preview(blob Blob) (Blob, error)
 }
 
+// FileDiffer is implemented by handlers that can read both sides of a diff
+// from files on disk rather than be handed their bytes (FHR protocol 1.1's
+// `call`), so a large model is never held in forge's memory. TakesFiles says
+// whether this one does: a subprocess handler knows only once its binary has
+// answered `info`. Asked when needed, not at load.
+type FileDiffer interface {
+	TakesFiles() bool
+	// DiffFiles compares the files at base and head; "" is a side that has no
+	// such file, which the handler reads as empty.
+	DiffFiles(base, head string) (StructuredDiff, error)
+}
+
+// FilePreviewer is a Previewer that reads its input from a file and writes the
+// preview to another, for the same reason as FileDiffer.
+type FilePreviewer interface {
+	PreviewFile(in, out string) error
+}
+
 // PreviewerProvider is implemented by handlers that have a preview only
 // sometimes — a subprocess handler whose binary may or may not declare one.
 // Asked when needed, not at load.

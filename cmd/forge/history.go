@@ -153,6 +153,7 @@ func showFile(repoDir string, reg *handler.Registry, path string, base, head for
 	if err != nil {
 		return err
 	}
+	defer fc.Close()
 	switch {
 	case !fc.BaseFound && !fc.HeadFound:
 		fmt.Printf("  %-46s not in %s or %s\n", path, base, head)

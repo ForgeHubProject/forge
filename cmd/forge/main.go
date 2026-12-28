@@ -14,10 +14,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/forgehubproject/forge/internal/credential"
@@ -1121,6 +1124,7 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 	if err != nil {
 		return err
 	}
+	defer fc.Close()
 
 	switch {
 	case !fc.BaseFound && !fc.HeadFound:
@@ -1141,36 +1145,55 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 // browser page rendered by the format's FHR renderer bundle (SPEC-RENDERING §3b).
 // forge diff --web and forge show --web both end here.
 func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool) error {
-	payload, err := webDiffPayload(repoDir, reg, path, base, head)
+	payload, done, err := webDiffPayload(repoDir, reg, path, base, head)
 	if err != nil {
 		return err
 	}
+	defer done()
+	// The page is served until the process is interrupted, and the files the
+	// comparison made are served with it, so they go when it's interrupted.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		done()
+		os.Exit(130)
+	}()
 	return webdiff.Serve(payload, openBrowser)
 }
 
 // webDiffPayload computes one file's semantic diff between two sources and
 // gathers everything the loopback page serves. A side that lacks the file is
 // left nil, which the page serves as absent: wholly added or wholly removed.
-func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source) (webdiff.Payload, error) {
+// When the handler read files, the page serves those files, and done removes
+// the ones the comparison made; the caller calls it once it stops serving.
+func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source) (_ webdiff.Payload, done func(), err error) {
 	fc, err := forgerepo.CompareFile(context.Background(), repoDir, reg, path, base, head)
 	if err != nil {
-		return webdiff.Payload{}, err
+		return webdiff.Payload{}, nil, err
 	}
+	var once sync.Once
+	closeFC := func() { once.Do(func() { _ = fc.Close() }) }
+	defer func() {
+		if err != nil {
+			closeFC()
+		}
+	}()
 	if !fc.Semantic {
-		return webdiff.Payload{}, fmt.Errorf("--web needs a semantic handler; %s has none — drop --web for git's text diff", path)
+		return webdiff.Payload{}, nil, fmt.Errorf("--web needs a semantic handler; %s has none — drop --web for git's text diff", path)
 	}
 	if !fc.BaseFound && !fc.HeadFound {
-		return webdiff.Payload{}, fmt.Errorf("%s is not in %s or %s", path, base, head)
+		return webdiff.Payload{}, nil, fmt.Errorf("%s is not in %s or %s", path, base, head)
 	}
 
 	diffJSON, err := json.Marshal(fc.Diff)
 	if err != nil {
-		return webdiff.Payload{}, fmt.Errorf("encoding diff: %w", err)
+		return webdiff.Payload{}, nil, fmt.Errorf("encoding diff: %w", err)
 	}
 
 	rendererPath, err := ensureRenderer(fc.HandlerID)
 	if err != nil {
-		return webdiff.Payload{}, err
+		return webdiff.Payload{}, nil, err
 	}
 
 	payload := webdiff.Payload{
@@ -1183,9 +1206,11 @@ func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, he
 		Chunks:     fhr.InstalledRendererChunks(fc.HandlerID),
 		Base:       fc.Base,
 		Head:       fc.Head,
+		BaseFile:   fc.BaseFile,
+		HeadFile:   fc.HeadFile,
 	}
-	addPreviews(&payload, reg, path)
-	return payload, nil
+	addPreviews(&payload, reg, path, &fc)
+	return payload, closeFC, nil
 }
 
 // addPreviews asks the file's handler for its previews of both sides, when it
@@ -1193,7 +1218,11 @@ func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, he
 // GLB its handler computed the diff over. This is the machine's own compute,
 // with no size ceiling but the machine's. Best effort: a side that fails is
 // left out and said so, and the page still shows the change tree.
-func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string) {
+//
+// When the comparison's sides are files and the previewer takes files too, the
+// previews are files beside them, so neither side nor its preview is held in
+// memory.
+func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string, fc *forgerepo.FileComparison) {
 	h, err := reg.Resolve(path)
 	if err != nil {
 		return
@@ -1218,6 +1247,25 @@ func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string) {
 		return out
 	}
 	p.PreviewType = previewer.PreviewMediaType()
+	if fp, ok := previewer.(handler.FilePreviewer); ok && fc.OnDisk() {
+		convertFile := func(side, in string) string {
+			if in == "" {
+				return ""
+			}
+			out, err := fc.NewFile("preview-" + side)
+			if err == nil {
+				err = fp.PreviewFile(in, out)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "forge: no preview of the %s side of %s: %v\n", side, path, err)
+				return ""
+			}
+			return out
+		}
+		p.PreviewBaseFile = convertFile("base", p.BaseFile)
+		p.PreviewHeadFile = convertFile("head", p.HeadFile)
+		return
+	}
 	p.PreviewBase = convert("base", p.Base)
 	p.PreviewHead = convert("head", p.Head)
 }
