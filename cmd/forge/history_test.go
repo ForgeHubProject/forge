@@ -699,6 +699,86 @@ func TestShowRootCommit(t *testing.T) {
 	mustContain(t, out, "+ [payload] "+b64("v1"), "+ [payload] "+b64("gone"), "notes.txt")
 }
 
+// forge show --web renders one file's change in the commit, so it takes exactly
+// one path, and one the commit changed.
+func TestShowWebNeedsOneChangedFile(t *testing.T) {
+	newHistoryRepo(t)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"HEAD"}, "exactly one file"},
+		{[]string{"HEAD", "--", "asset.unit", "notes.txt"}, "exactly one file"},
+		{[]string{"HEAD", "--", "."}, "HEAD changed 4 under ."},
+		{[]string{"HEAD", "--", ".forge/formats"}, "HEAD did not change .forge/formats"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			_, err := runForge(t, showCmd(), append([]string{"--web", "--no-open"}, tc.args...)...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected an error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// No renderer is installed under the temp HOME, so each run stops at renderer
+// resolution: after the commit's sources were chosen and the diff computed.
+func TestShowWebReachesTheRenderer(t *testing.T) {
+	repo := newHistoryRepo(t)
+	root := gitOutputT(t, repo, "rev-list", "--max-parents=0", "HEAD")
+
+	for _, args := range [][]string{
+		{"HEAD", "--", "asset.unit"},
+		{"HEAD", "added.unit"},
+		{"HEAD", "--", "removed.unit"},
+		{root, "--", "asset.unit"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			_, err := runForge(t, showCmd(), append([]string{"--web", "--no-open"}, args...)...)
+			if err == nil || !strings.Contains(err.Error(), "renderer") {
+				t.Fatalf("expected --web to get as far as renderer resolution, got: %v", err)
+			}
+		})
+	}
+}
+
+// What the page serves: a commit against its first parent, and a root commit
+// against nothing, so a file in the root commit has no base and is wholly added.
+// forge diff has no revision for that empty side; this is the command that can
+// show it.
+func TestShowWebServesTheCommitsOwnChange(t *testing.T) {
+	repo := newHistoryRepo(t)
+	renderers := filepath.Join(os.Getenv("HOME"), ".forge", "renderers")
+	writeFileT(t, filepath.Join(renderers, "unit-stub.js"), "export {};\n")
+	root := gitOutputT(t, repo, "rev-list", "--max-parents=0", "HEAD")
+
+	payload := func(rev, path string) (base, head []byte, compare, diff string) {
+		t.Helper()
+		commit := gitOutputT(t, repo, "rev-parse", rev)
+		b, h := commitSources(context.Background(), repo, rev, commit)
+		p, err := webDiffPayload(repo, defaultRegistry(), path, b, h)
+		if err != nil {
+			t.Fatalf("%s %s: %v", rev, path, err)
+		}
+		return p.Base, p.Head, p.Compare, string(p.DiffJSON)
+	}
+
+	base, head, compare, diff := payload(root, "asset.unit")
+	if base != nil || string(head) != "v1" {
+		t.Errorf("root commit: want no base and head v1, got base %q head %q", base, head)
+	}
+	mustContain(t, compare, "nothing → "+root)
+	mustContain(t, diff, `"kind":"added"`, b64("v1"))
+
+	base, head, compare, diff = payload("HEAD", "asset.unit")
+	if string(base) != "v1" || string(head) != "v2" {
+		t.Errorf("HEAD: want its first parent's v1 against v2, got base %q head %q", base, head)
+	}
+	mustContain(t, compare, "HEAD^ → HEAD")
+	mustContain(t, diff, `"kind":"modified"`)
+}
+
 func TestShowFiltersByPath(t *testing.T) {
 	newHistoryRepo(t)
 
