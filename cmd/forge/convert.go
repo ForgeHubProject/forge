@@ -53,7 +53,14 @@ func runConvert(cmd *cobra.Command, args []string) error {
 	rev, _ := cmd.Flags().GetString("rev")
 	reg := forgerepo.AllFormatsRegistry(context.Background())
 	if rev == "" {
-		return convertFile(reg, args[0], to, out, force, cmd.OutOrStdout(), func() ([]byte, error) { return os.ReadFile(args[0]) })
+		return convertFile(reg, args[0], to, out, force, cmd.OutOrStdout(), func() ([]byte, error) {
+			data, err := os.ReadFile(args[0])
+			if err != nil {
+				return nil, err
+			}
+			// A file git-lfs left as a pointer is converted as the file it stands for.
+			return forgerepo.ResolveLFS(context.Background(), ".", args[0], args[0], data)
+		})
 	}
 	return convertFile(reg, args[0], to, defaultRevOut(args[0], to, out), force, cmd.OutOrStdout(), func() ([]byte, error) {
 		return readAtRevision(context.Background(), rev, args[0])
@@ -88,7 +95,7 @@ func readAtRevision(ctx context.Context, rev, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s does not exist at %s: %w", path, rev, err)
 	}
-	return blob, nil
+	return forgerepo.ResolveLFS(ctx, dir, path, path+" at "+rev, blob)
 }
 
 // convertFile reads src, converts it to the format named by to, and writes the

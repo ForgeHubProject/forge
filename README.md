@@ -276,6 +276,41 @@ change `forge diff` has no base revision to name.
 
 ---
 
+## Git LFS
+
+forge uses standard Git LFS through git-lfs, which you install as you would for
+git ([git-lfs.com](https://git-lfs.com), then `git lfs install`). forge adds no
+LFS settings of its own.
+
+- **`forge lfs <args>` is `git lfs <args>`**: `forge lfs track "*.glb"`,
+  `forge lfs pull`, `forge lfs migrate`, and the rest, with git-lfs's exit status.
+- **`forge clone` gets LFS files the way `git clone` does.** With git-lfs
+  installed, git checks the clone out, so git-lfs downloads the LFS files and sets
+  the clone up for later pushes and pulls. `GIT_LFS_SKIP_SMUDGE=1` leaves
+  pointers, and `forge lfs pull` gets the files later. Without git-lfs the clone
+  still succeeds, and forge says how many files are in LFS, how much they come to,
+  and how to install git-lfs.
+- **`forge push` and `forge pull` run git**, so git-lfs uploads and downloads as
+  it does for git.
+- **Diffs, `forge show`, `forge convert`, merges and the MCP tools read the file,
+  never its pointer.** For a past revision git-lfs takes the file from its local
+  store, or downloads that one file and keeps it, so the next read is local.
+  Signing in is git-lfs's, with the credential `forge login` stores. When the file
+  can't be had (git-lfs isn't installed, the download fails, or downloads are
+  skipped), forge says so, with the file's size and the fix, rather than compare
+  the pointer's text.
+- **Merges.** `git lfs track` writes `merge=lfs`, which has git merge the
+  pointers' text; after a conflict, `forge mergetool` merges the real files from
+  the merge's three versions. To have forge's merge driver merge LFS files during
+  `git merge`, mark them `merge=forge` next to `filter=lfs`. forge then merges the
+  files and hands git back a pointer to the result:
+
+  ```
+  *.glb filter=lfs diff=lfs merge=forge -text
+  ```
+
+---
+
 ## Agents — `forge mcp`
 
 An agent reviewing a repository full of structured files is blind exactly where a
@@ -538,6 +573,8 @@ For HTTPS operations, `forge clone` resolves credentials in this order:
 3. `git credential fill` — anything already stored (via `forge login`, `git credential approve`, or an OS credential manager)
 
 If none of these produce a credential and the repository requires auth, the clone fails with the server's 401 rather than a generic "not found".
+
+With git-lfs installed, the checkout that ends `forge clone` downloads LFS files with the same credential, offered to git-lfs for that server only and saved nowhere.
 
 **HTTPS is required for credential-manager support.** Git credential helpers key their lookups on `protocol` + `host`; browser- and OS-level credential managers generally won't offer to fill or prompt for a plain `http://` remote the way they do for `https://` (this is a property of the credential helpers themselves, not something Forge or ForgeHub control). Self-hosted ForgeHub instances should run behind TLS in any environment where this matters — plain-HTTP setups will work, but `git credential fill` may come back empty even when a credential was stored, since some helpers refuse to match on `http`.
 

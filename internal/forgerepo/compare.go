@@ -321,7 +321,8 @@ func SourceEntry(ctx context.Context, repoDir string, src Source, path string) s
 // blobAt returns path's bytes at one source and whether that source holds a blob
 // there at all. entry is what SourceEntry reported, since only a blob has bytes.
 // Revision blobs come from git itself — `git show <rev>:<path>`, the mechanism
-// the merge path already uses to read index stages.
+// the merge path already uses to read index stages. A Git LFS pointer, on either
+// side, is swapped for the file it stands for (ResolveLFS).
 func blobAt(ctx context.Context, repoDir string, src Source, path, entry string) ([]byte, bool, error) {
 	if entry != "blob" {
 		return nil, false, nil
@@ -344,13 +345,18 @@ func blobAt(ctx context.Context, repoDir string, src Source, path, entry string)
 		if err != nil {
 			return nil, false, fmt.Errorf("reading %s: %w", path, err)
 		}
-		return data, true, nil
+		// git-lfs leaves a pointer on disk when it was not installed, or was told
+		// to skip downloads, at checkout. The pointer stands for the file HEAD
+		// holds, so it is read as that file rather than compared as text.
+		data, err = ResolveLFS(ctx, repoDir, path, path+" in the working tree", data)
+		return data, err == nil, err
 	}
 	data, err := GitOutput(ctx, repoDir, "show", src.Rev+":"+path)
 	if err != nil {
 		return nil, false, fmt.Errorf("reading %s at %s: %w", path, src.Name, err)
 	}
-	return data, true, nil
+	data, err = ResolveLFS(ctx, repoDir, path, path+" at "+src.Name, data)
+	return data, err == nil, err
 }
 
 // FileComparison is one path compared across two sources.
