@@ -1,5 +1,8 @@
+# The binary is built with -s -w (no symbols), so there is nothing for a debuginfo package.
+%global debug_package %{nil}
+
 Name:           forge
-Version:        1.0.1
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Git-based version control CLI for 3D models and game assets
 
@@ -9,6 +12,7 @@ Source0:        https://github.com/forgehubproject/forge/archive/refs/tags/v%{ve
 
 BuildRequires:  golang >= 1.21
 BuildRequires:  git
+Recommends:     git-lfs
 
 %description
 Forge layers semantic diff and merge on top of git, enabling humans and
@@ -40,11 +44,17 @@ go test ./...
 %{_bindir}/forge
 
 %changelog
+* Mon Dec 28 2026 Yakup Atahanov <yakup.atahanow.b@gmail.com> - 1.1.0-1
+- New upstream release: diffs, history, merges and clone work with files
+  kept in Git LFS; forge lfs; forge show --web; protocol 1.1 handlers get
+  files by path; forge convert
+- Recommend git-lfs
+
 * Tue Sep 29 2026 Yakup Atahanov <yakup.atahanow.b@gmail.com> - 1.0.1-1
 - New upstream release: the git merge driver chooses the format handler by
   the file's real path, so git merge reaches semantic handlers
 
-* Mon Sep 08 2026 Toufic Majdalani <toufic@touficmajdalani.com> - 1.0.0-1
+* Tue Sep 08 2026 Toufic Majdalani <toufic@touficmajdalani.com> - 1.0.0-1
 - Initial release
 - Git-based CLI with semantic diff and merge for 3D models, game assets,
   and binary formats via the FHR plugin system
