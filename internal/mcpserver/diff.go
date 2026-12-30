@@ -57,6 +57,7 @@ func (s *server) semanticDiff(ctx context.Context, _ *mcp.CallToolRequest, in se
 	if err != nil {
 		return nil, out, err
 	}
+	defer fc.Close()
 
 	switch {
 	case !fc.BaseFound && !fc.HeadFound:

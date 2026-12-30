@@ -235,6 +235,13 @@ func (s *server) readWorktreeState(ctx context.Context, path string) worktreeSta
 	st.read = true
 	st.markers = hasConflictMarkers(data)
 	if ours, err := forgerepo.GitOutput(ctx, s.root, "show", ":2:"+path); err == nil {
+		// The working tree holds the file a Git LFS pointer stands for, so the
+		// checked-out side is compared as that file. Whether it can be had at all
+		// is beside the point here: one git-lfs cannot get stays a pointer, which
+		// is then simply not what the working tree holds.
+		if file, err := forgerepo.ResolveLFS(ctx, s.root, path, path, ours); err == nil {
+			ours = file
+		}
 		st.ours = bytes.Equal(data, ours)
 	}
 	return st
@@ -517,16 +524,29 @@ type indexStages struct {
 // error. A missing stage 2 or 3 is: the file exists on only one side, which is a
 // disagreement about whether it exists at all, and no handler can merge content
 // that is not there.
+//
+// A stage that is a Git LFS pointer is read as the file it stands for, so a
+// handler merges files and not pointers; one git-lfs cannot get is the error.
 func (s *server) indexStages(ctx context.Context, path string) (indexStages, error) {
 	var st indexStages
-	st.base, _ = forgerepo.GitOutput(ctx, s.root, "show", ":1:"+path)
-
 	var err error
+	if st.base, err = forgerepo.GitOutput(ctx, s.root, "show", ":1:"+path); err == nil {
+		if st.base, err = forgerepo.ResolveLFS(ctx, s.root, path, path+" in the common ancestor", st.base); err != nil {
+			return st, err
+		}
+	}
+
 	if st.ours, err = forgerepo.GitOutput(ctx, s.root, "show", ":2:"+path); err != nil {
 		return st, fmt.Errorf("%s is unmerged but the index holds no version of it on the checked-out side, so this is a conflict about whether the file exists rather than about what is inside it: decide it with git at a terminal", path)
 	}
+	if st.ours, err = forgerepo.ResolveLFS(ctx, s.root, path, path+" on the checked-out side", st.ours); err != nil {
+		return st, err
+	}
 	if st.theirs, err = forgerepo.GitOutput(ctx, s.root, "show", ":3:"+path); err != nil {
 		return st, fmt.Errorf("%s is unmerged but the index holds no version of it on the side being merged in, so this is a conflict about whether the file exists rather than about what is inside it: decide it with git at a terminal", path)
+	}
+	if st.theirs, err = forgerepo.ResolveLFS(ctx, s.root, path, path+" on the side being merged in", st.theirs); err != nil {
+		return st, err
 	}
 	return st, nil
 }

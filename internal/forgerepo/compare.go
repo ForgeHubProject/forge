@@ -321,7 +321,8 @@ func SourceEntry(ctx context.Context, repoDir string, src Source, path string) s
 // blobAt returns path's bytes at one source and whether that source holds a blob
 // there at all. entry is what SourceEntry reported, since only a blob has bytes.
 // Revision blobs come from git itself — `git show <rev>:<path>`, the mechanism
-// the merge path already uses to read index stages.
+// the merge path already uses to read index stages. A Git LFS pointer, on either
+// side, is swapped for the file it stands for (ResolveLFS).
 func blobAt(ctx context.Context, repoDir string, src Source, path, entry string) ([]byte, bool, error) {
 	if entry != "blob" {
 		return nil, false, nil
@@ -344,32 +345,70 @@ func blobAt(ctx context.Context, repoDir string, src Source, path, entry string)
 		if err != nil {
 			return nil, false, fmt.Errorf("reading %s: %w", path, err)
 		}
-		return data, true, nil
+		// git-lfs leaves a pointer on disk when it was not installed, or was told
+		// to skip downloads, at checkout. The pointer stands for the file HEAD
+		// holds, so it is read as that file rather than compared as text.
+		data, err = ResolveLFS(ctx, repoDir, path, path+" in the working tree", data)
+		return data, err == nil, err
 	}
 	data, err := GitOutput(ctx, repoDir, "show", src.Rev+":"+path)
 	if err != nil {
 		return nil, false, fmt.Errorf("reading %s at %s: %w", path, src.Name, err)
 	}
-	return data, true, nil
+	data, err = ResolveLFS(ctx, repoDir, path, path+" at "+src.Name, data)
+	return data, err == nil, err
 }
 
 // FileComparison is one path compared across two sources.
+//
+// A handler that takes files (handler.FileDiffer) is handed each side by path,
+// and the comparison keeps those paths, in BaseFile and HeadFile, instead of
+// the bytes; any other handler is handed the bytes, kept in Base and Head. Close
+// removes the files the comparison made, so a caller that serves the sides
+// closes it only when it's done serving them.
 type FileComparison struct {
 	Path      string
 	HandlerID string // the handler that resolved; "text" for the catch-all
 	Semantic  bool   // a format handler claimed the path
 	Diff      handler.StructuredDiff
-	Base      []byte // nil when the base side holds no such file
+	Base      []byte // nil when the base side holds no such file, or is in BaseFile
 	Head      []byte
+	BaseFile  string // the base side's file, when the handler took files; "" for none
+	HeadFile  string
 	BaseFound bool
 	HeadFound bool
+
+	scratch sideScratch
 }
+
+// OnDisk reports whether the sides are files (BaseFile, HeadFile) rather than bytes.
+func (fc *FileComparison) OnDisk() bool { return fc.BaseFile != "" || fc.HeadFile != "" }
+
+// NewFile makes an empty file for the caller to have written, beside the
+// comparison's own and removed with them by Close: where a handler's preview
+// of a side goes, say. name must be unique within the comparison.
+func (fc *FileComparison) NewFile(name string) (string, error) {
+	f, err := fc.scratch.file(name)
+	if err != nil {
+		return "", err
+	}
+	return f.Name(), f.Close()
+}
+
+// Close removes the files the comparison wrote: revisions streamed out of git,
+// and Git LFS objects git-lfs downloaded for it. Files it only read, the
+// working tree's and git-lfs's own store, stay.
+func (fc *FileComparison) Close() error { return fc.scratch.remove() }
 
 // CompareFile produces the semantic diff of one path between two sources, and is
 // the single route every mode takes — the working tree against HEAD or any
 // revision, revision to revision, forge show, and the --web page — so they all
 // compute a change the same way, and so callers outside the CLI can compute it
 // identically too. path is repo-relative and slash-separated (RelPath).
+//
+// A handler that takes files gets each side as one, where possible the file the
+// bytes already sit in (sideFileAt), so a large model is never read into
+// memory; the caller closes the comparison when done with them.
 //
 // A path no format handler claims is reported with Semantic false and its bytes
 // left unread: every caller renders those through git's own text diff, so
@@ -396,6 +435,9 @@ func CompareFile(ctx context.Context, repoDir string, reg *handler.Registry, pat
 		return fc, nil
 	}
 
+	if fd, ok := h.(handler.FileDiffer); ok && fd.TakesFiles() {
+		return compareFiles(ctx, repoDir, fd, fc, base, head, baseEntry, headEntry)
+	}
 	fc.Base, fc.BaseFound, err = blobAt(ctx, repoDir, base, path, baseEntry)
 	if err != nil {
 		return fc, err
@@ -409,6 +451,27 @@ func CompareFile(ctx context.Context, repoDir string, reg *handler.Registry, pat
 	fc.Diff, err = h.Diff(fc.Base, fc.Head)
 	if err != nil {
 		return fc, fmt.Errorf("diff %s: %w", path, err)
+	}
+	return fc, nil
+}
+
+// compareFiles is CompareFile for a handler that takes files: each side is a
+// file, and an absent one is the empty path, which the handler reads as an
+// empty blob. On an error the files made so far are removed.
+func compareFiles(ctx context.Context, repoDir string, h handler.FileDiffer, fc FileComparison, base, head Source, baseEntry, headEntry string) (_ FileComparison, err error) {
+	defer func() {
+		if err != nil {
+			_ = fc.Close()
+		}
+	}()
+	if fc.BaseFile, fc.BaseFound, err = sideFileAt(ctx, repoDir, base, fc.Path, baseEntry, "base", &fc.scratch); err != nil {
+		return fc, err
+	}
+	if fc.HeadFile, fc.HeadFound, err = sideFileAt(ctx, repoDir, head, fc.Path, headEntry, "head", &fc.scratch); err != nil {
+		return fc, err
+	}
+	if fc.Diff, err = h.DiffFiles(fc.BaseFile, fc.HeadFile); err != nil {
+		return fc, fmt.Errorf("diff %s: %w", fc.Path, err)
 	}
 	return fc, nil
 }

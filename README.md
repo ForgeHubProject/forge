@@ -234,7 +234,8 @@ forge show HEAD
 ```
 
 A file one side does not have arrives at the handler as an empty blob, which is
-what "wholly added" and "wholly removed" mean. `--web` takes the same revisions.
+what "wholly added" and "wholly removed" mean. `--web` takes the same revisions,
+on `forge diff` and on `forge show`.
 
 ---
 
@@ -268,6 +269,45 @@ The page takes revisions too — `forge diff --web <base> <head> <file>` renders
 historical change — and its header names which two versions are on screen, so a
 rendered page never leaves you guessing whether you are looking at uncommitted
 work or at a commit.
+
+`forge show --web <revision> -- <file>` renders what one commit did to one file,
+against its first parent. In a root commit the file is wholly added: the one
+change `forge diff` has no base revision to name.
+
+---
+
+## Git LFS
+
+forge uses standard Git LFS through git-lfs, which you install as you would for
+git ([git-lfs.com](https://git-lfs.com), then `git lfs install`). forge adds no
+LFS settings of its own.
+
+- **`forge lfs <args>` is `git lfs <args>`**: `forge lfs track "*.glb"`,
+  `forge lfs pull`, `forge lfs migrate`, and the rest, with git-lfs's exit status.
+- **`forge clone` gets LFS files the way `git clone` does.** With git-lfs
+  installed, git checks the clone out, so git-lfs downloads the LFS files and sets
+  the clone up for later pushes and pulls. `GIT_LFS_SKIP_SMUDGE=1` leaves
+  pointers, and `forge lfs pull` gets the files later. Without git-lfs the clone
+  still succeeds, and forge says how many files are in LFS, how much they come to,
+  and how to install git-lfs.
+- **`forge push` and `forge pull` run git**, so git-lfs uploads and downloads as
+  it does for git.
+- **Diffs, `forge show`, `forge convert`, merges and the MCP tools read the file,
+  never its pointer.** For a past revision git-lfs takes the file from its local
+  store, or downloads that one file and keeps it, so the next read is local.
+  Signing in is git-lfs's, with the credential `forge login` stores. When the file
+  can't be had (git-lfs isn't installed, the download fails, or downloads are
+  skipped), forge says so, with the file's size and the fix, rather than compare
+  the pointer's text.
+- **Merges.** `git lfs track` writes `merge=lfs`, which has git merge the
+  pointers' text; after a conflict, `forge mergetool` merges the real files from
+  the merge's three versions. To have forge's merge driver merge LFS files during
+  `git merge`, mark them `merge=forge` next to `filter=lfs`. forge then merges the
+  files and hands git back a pointer to the result:
+
+  ```
+  *.glb filter=lfs diff=lfs merge=forge -text
+  ```
 
 ---
 
@@ -450,7 +490,11 @@ exit 0 on success, 1 on error
 stdout: { "name": "gltf", "version": "1.2.0", "formats": [".glb", ".gltf"] }
 ```
 
-Binary blobs are base64-encoded to keep the transport pure JSON. For very large files, a future protocol version may switch to a length-prefixed binary framing — the `info` response includes a `protocol` version field for forward compatibility.
+In these subcommands, protocol 1.0, binary blobs are base64-encoded inside the JSON. A handler whose `info` reports `"protocol": "1.1"` also answers `forge-handler-<name> call`, which takes the files by path instead (FHR SPEC §7), and forge uses it whenever the handler offers it:
+
+- **forge loads no file into memory.** It hands over the file the bytes already sit in: the working tree's own file, or the copy git-lfs keeps in its local store for a file kept in Git LFS.
+- **Revisions:** only a revision's blob, which git keeps compressed, is streamed out to a file of forge's own, under `~/.cache/forge/tmp` (not `/tmp`, which is often held in memory). It is removed when forge is done with it.
+- **`--web`:** `forge diff --web` and `forge show --web` serve those same files to the page, with range requests.
 
 Handlers that cannot implement `merge` return `exit 1` with `{ "error": "not supported" }`. Forge falls back to "pick a side", the same as plain git today. `diff` alone is already a massive improvement over "Binary files differ."
 
@@ -533,6 +577,8 @@ For HTTPS operations, `forge clone` resolves credentials in this order:
 3. `git credential fill` — anything already stored (via `forge login`, `git credential approve`, or an OS credential manager)
 
 If none of these produce a credential and the repository requires auth, the clone fails with the server's 401 rather than a generic "not found".
+
+With git-lfs installed, the checkout that ends `forge clone` downloads LFS files with the same credential, offered to git-lfs for that server only and saved nowhere.
 
 **HTTPS is required for credential-manager support.** Git credential helpers key their lookups on `protocol` + `host`; browser- and OS-level credential managers generally won't offer to fill or prompt for a plain `http://` remote the way they do for `https://` (this is a property of the credential helpers themselves, not something Forge or ForgeHub control). Self-hosted ForgeHub instances should run behind TLS in any environment where this matters — plain-HTTP setups will work, but `git credential fill` may come back empty even when a credential was stored, since some helpers refuse to match on `http`.
 

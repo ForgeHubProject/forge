@@ -14,10 +14,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/forgehubproject/forge/internal/credential"
@@ -42,9 +45,19 @@ var version = "dev"
 
 func main() {
 	if err := rootCmd().Execute(); err != nil {
+		var status exitStatus
+		if errors.As(err, &status) {
+			os.Exit(int(status))
+		}
 		os.Exit(1)
 	}
 }
+
+// exitStatus is a command's exit status when it is the status of a program forge
+// ran in its place — git, for a pass-through — which has already said why.
+type exitStatus int
+
+func (s exitStatus) Error() string { return fmt.Sprintf("exit status %d", int(s)) }
 
 // defaultRegistry builds the handler registry for the repository the command
 // was run in. A command's handler subprocesses are bound to no context narrower
@@ -94,6 +107,9 @@ func rootCmd() *cobra.Command {
 		// Identity and git options live in git's config — the single source of
 		// truth forge reads through (issue #30). No forge-side config store.
 		gitPassthrough("config", "Get and set repository or global options (delegates to git)"),
+		// Git LFS is git-lfs's: forge lfs track, forge lfs pull, forge lfs migrate
+		// and the rest are git lfs's own commands.
+		gitPassthrough("lfs", "Work with Git LFS files (delegates to git lfs)"),
 		completionCmd(),
 	)
 	return root
@@ -499,12 +515,24 @@ func cloneCmd() *cobra.Command {
 }
 
 func runClone(cmd *cobra.Command, args []string) error {
+	cmd.SilenceUsage = true // the arguments were fine; a failure now is not a usage error
 	rawURL := args[0]
 	dir := ""
 	if len(args) == 2 {
 		dir = args[1]
 	} else {
 		dir = repoNameFromURL(rawURL)
+	}
+	// A repository on this machine is recorded by its absolute path, as git clone
+	// records it. go-git keeps the path as typed, and a relative one names
+	// something else from inside the clone, where git — and git-lfs, which looks
+	// for its files beside the repository — reads it.
+	if !strings.Contains(rawURL, "://") {
+		if st, err := os.Stat(rawURL); err == nil && st.IsDir() {
+			if abs, err := filepath.Abs(rawURL); err == nil {
+				rawURL = abs
+			}
+		}
 	}
 
 	token, _ := cmd.Flags().GetString("token")
@@ -516,6 +544,14 @@ func runClone(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	cloneOpts.Progress = os.Stdout
+
+	// With git-lfs installed, git checks the files out, as at the end of git
+	// clone. That is what runs git-lfs's filter, so files kept in Git LFS are
+	// downloaded and checked out, git-lfs sets the clone up for later pushes and
+	// pulls, and every setting git-lfs reads — GIT_LFS_SKIP_SMUDGE among them —
+	// applies. go-git runs no filters, so it only fetches.
+	lfsInstalled := forgerepo.LFSInstalled(context.Background())
+	cloneOpts.NoCheckout = lfsInstalled
 
 	fmt.Printf("Cloning into '%s'...\n", dir)
 
@@ -530,14 +566,132 @@ func runClone(cmd *cobra.Command, args []string) error {
 		}
 	} else if err != nil {
 		return fmt.Errorf("clone failed: %w", err)
+	} else if lfsInstalled {
+		sshKeyGiven := cmd.Flags().Changed("ssh-key")
+		if err := checkoutClone(dir, lfsCloneEnv(rawURL, cloneOpts, sshKey, sshKeyGiven)); err != nil {
+			// git clone's own answer to a checkout that fails: the clone is there,
+			// and the checkout can be run again once the problem is fixed.
+			return fmt.Errorf("clone succeeded, but checkout failed: %w\n"+
+				"  fix the problem above, then run this in %s: forge checkout -f HEAD", err, dir)
+		}
 	}
 
 	if err := setupGitMergeDriver(dir); err != nil {
 		fmt.Fprintf(os.Stderr, "forge: warning: could not configure git merge driver: %v\n", err)
 	}
 
+	reportLFSPointers(dir, lfsInstalled)
 	reportMissingHandlers(dir)
 	return nil
+}
+
+// checkoutClone checks out a clone go-git fetched without checking it out, with
+// git, so git-lfs's filter runs over it exactly as it does in git clone.
+func checkoutClone(dir string, env []string) error {
+	c := exec.Command("git", "checkout", "--quiet", "--force", "HEAD")
+	c.Dir = dir
+	c.Env = append(os.Environ(), env...)
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	return c.Run()
+}
+
+// lfsCloneEnv is what git-lfs needs to sign in the way go-git just did, so the
+// checkout downloads with the same credential the clone fetched with.
+//
+// A username and password — a --token, a token from the environment, or what a
+// credential helper gave — are offered to git-lfs through a credential helper
+// that answers only for the clone's own server, with the values passed in the
+// environment rather than on a command line. The helper stores nothing: a token
+// given for one clone is not saved for later ones. An SSH key named with
+// --ssh-key is passed to ssh, which is what git-lfs signs in with over SSH.
+func lfsCloneEnv(rawURL string, opts *gogit.CloneOptions, sshKey string, sshKeyGiven bool) []string {
+	var env []string
+	if auth, ok := opts.Auth.(*gogithttp.BasicAuth); ok {
+		if u, err := url.Parse(rawURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+			scope := "credential." + u.Scheme + "://" + u.Host + ".helper"
+			env = append(env, gitConfigEnv(
+				[2]string{scope, ""}, // drop the helpers configured for this server, for this checkout only
+				[2]string{scope, `!f() { test "$1" = get || return 0; printf 'username=%s\npassword=%s\n' "$FORGE_CLONE_USERNAME" "$FORGE_CLONE_PASSWORD"; }; f`},
+			)...)
+			env = append(env, "FORGE_CLONE_USERNAME="+auth.Username, "FORGE_CLONE_PASSWORD="+auth.Password)
+		}
+	}
+	if sshKeyGiven && isSSHURL(rawURL) && os.Getenv("GIT_SSH_COMMAND") == "" {
+		env = append(env, "GIT_SSH_COMMAND=ssh -o IdentitiesOnly=yes -i "+shellQuote(sshKey))
+	}
+	return env
+}
+
+// gitConfigEnv sets git configuration for one command through the environment
+// (GIT_CONFIG_COUNT), after any the environment already sets that way.
+func gitConfigEnv(pairs ...[2]string) []string {
+	n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
+	var env []string
+	for i, kv := range pairs {
+		env = append(env,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
+	}
+	return append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(pairs)))
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// reportLFSPointers says when a clone's working tree holds Git LFS pointers in
+// place of files — git-lfs is not installed, is not set up, or was told to skip
+// the downloads — how many, how much they come to, and how to get them.
+func reportLFSPointers(dir string, lfsInstalled bool) {
+	ctx := context.Background()
+	files, err := forgerepo.LFSFilesAt(ctx, dir, "HEAD")
+	if err != nil || len(files) == 0 {
+		return
+	}
+	left := forgerepo.LFSPointersLeft(dir, files)
+	if len(left) == 0 {
+		return
+	}
+	var total int64
+	for _, f := range left {
+		total += f.Pointer.Size
+	}
+	subject := fmt.Sprintf("%d files in this repository are kept in Git LFS (%s in all)", len(left), forgerepo.FormatSize(total))
+	as, them := "they were checked out as pointers", "them"
+	if len(left) == 1 {
+		subject = fmt.Sprintf("1 file in this repository is kept in Git LFS (%s)", forgerepo.FormatSize(total))
+		as, them = "it was checked out as a pointer", "it"
+	}
+
+	fmt.Println()
+	switch {
+	case !lfsInstalled:
+		fmt.Printf("%s, and git-lfs is not installed, so %s.\n", subject, as)
+		fmt.Println("Install git-lfs (https://git-lfs.com) and run: git lfs install")
+		fmt.Printf("Then run this in %s: forge lfs pull\n", dir)
+	case forgerepo.LFSSkipSmudge():
+		fmt.Printf("%s, and GIT_LFS_SKIP_SMUDGE is set, so %s.\n", subject, as)
+		fmt.Printf("To download %s, run this in %s: forge lfs pull\n", them, dir)
+	case !lfsFilterConfigured(dir):
+		fmt.Printf("%s, and git-lfs is installed but not set up, so %s.\n", subject, as)
+		fmt.Println("Run: git lfs install")
+		fmt.Printf("Then run this in %s: forge lfs pull\n", dir)
+	default:
+		// lfs.fetchexclude, lfs.fetchinclude, or git-lfs set up to skip downloads.
+		fmt.Printf("%s, and git-lfs's settings skip downloading, so %s.\n", subject, as)
+		fmt.Printf("To download %s, run this in %s: forge lfs pull\n", them, dir)
+	}
+	fmt.Println()
+}
+
+// lfsFilterConfigured reports whether git is set up to run git-lfs's filter,
+// which `git lfs install` does.
+func lfsFilterConfigured(dir string) bool {
+	for _, key := range []string{"filter.lfs.process", "filter.lfs.smudge"} {
+		if out, err := forgerepo.GitOutput(context.Background(), dir, "config", "--get", key); err == nil && strings.TrimSpace(string(out)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // initEmptyClone recovers from go-git's ErrEmptyRemoteRepository: depending on
@@ -564,11 +718,11 @@ func buildCloneOptions(rawURL, token, sshKeyPath, sshPassword string) (*gogit.Cl
 	opts := &gogit.CloneOptions{URL: rawURL}
 
 	if isSSHURL(rawURL) {
-		if agent, err := gogitssh.NewSSHAgentAuth("git"); err == nil {
+		if agent, err := gogitssh.NewSSHAgentAuth(sshUser(rawURL)); err == nil {
 			opts.Auth = agent
 			return opts, nil
 		}
-		keys, err := gogitssh.NewPublicKeysFromFile("git", sshKeyPath, sshPassword)
+		keys, err := gogitssh.NewPublicKeysFromFile(sshUser(rawURL), sshKeyPath, sshPassword)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"SSH agent unavailable and could not load key %s: %w\n"+
@@ -807,12 +961,18 @@ func forgeHubErrorMessage(body []byte, status int) string {
 	return fmt.Sprintf("unexpected status %d", status)
 }
 
+// isSSHURL: ssh:// or scp-style user@host:path, whatever the user (ForgeHub uses forge@).
 func isSSHURL(rawURL string) bool {
-	if strings.HasPrefix(rawURL, "git@") {
-		return true
+	ep, err := transport.NewEndpoint(rawURL)
+	return err == nil && ep.Protocol == "ssh"
+}
+
+// sshUser is the account the URL names; ForgeHub's default when it names none.
+func sshUser(rawURL string) string {
+	if ep, err := transport.NewEndpoint(rawURL); err == nil && ep.User != "" {
+		return ep.User
 	}
-	u, err := url.Parse(rawURL)
-	return err == nil && u.Scheme == "ssh"
+	return "forge"
 }
 
 func defaultSSHKey() string {
@@ -902,7 +1062,24 @@ and a filename, and to name a path the working tree does not have.`,
 	}
 	cmd.Flags().Bool("web", false, "Render the diff in a local browser using the format's FHR renderer")
 	cmd.Flags().Bool("no-open", false, "With --web, print the URL but do not launch a browser")
+	cmd.Flags().String("embed", "", "With --web, show the diff on this ForgeHub page instead of forge's own tab: the address the Tier L panel gives")
 	return cmd
+}
+
+// webFlags reads --web's companions: whether to open a browser, and the
+// ForgeHub page to show the diff on (--embed), which needs --web.
+func webFlags(cmd *cobra.Command, web bool) (open bool, embed string, err error) {
+	noOpen, _ := cmd.Flags().GetBool("no-open")
+	embed, _ = cmd.Flags().GetString("embed")
+	if embed != "" {
+		if !web {
+			return false, "", fmt.Errorf("--embed shows a --web diff on a ForgeHub page; add --web")
+		}
+		if err := webdiff.CheckEmbedURL(embed); err != nil {
+			return false, "", err
+		}
+	}
+	return !noOpen, embed, nil
 }
 
 func runDiff(cmd *cobra.Command, args []string) error {
@@ -932,13 +1109,20 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The arguments were fine; a file that cannot be compared now — one Git LFS
+	// cannot get, say — is not a usage error, and usage text would bury why.
+	cmd.SilenceUsage = true
 
-	if web, _ := cmd.Flags().GetBool("web"); web {
+	web, _ := cmd.Flags().GetBool("web")
+	open, embed, err := webFlags(cmd, web)
+	if err != nil {
+		return err
+	}
+	if web {
 		if len(paths) != 1 {
 			return fmt.Errorf("forge diff --web needs exactly one file to render")
 		}
-		noOpen, _ := cmd.Flags().GetBool("no-open")
-		return diffFileWeb(repoDir, reg, paths[0], base, head, !noOpen)
+		return diffFileWeb(repoDir, reg, paths[0], base, head, open, embed)
 	}
 
 	if len(paths) > 0 {
@@ -987,6 +1171,7 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 	if err != nil {
 		return err
 	}
+	defer fc.Close()
 
 	switch {
 	case !fc.BaseFound && !fc.HeadFound:
@@ -1005,26 +1190,60 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 
 // diffFileWeb computes the semantic diff locally and serves it to a loopback
 // browser page rendered by the format's FHR renderer bundle (SPEC-RENDERING §3b).
-func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool) error {
-	fc, err := forgerepo.CompareFile(context.Background(), repoDir, reg, path, base, head)
+// forge diff --web and forge show --web both end here.
+//
+// embed, when set, is the ForgeHub page to show it on instead (ForgeHub#357).
+func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool, embed string) error {
+	payload, done, err := webDiffPayload(repoDir, reg, path, base, head)
 	if err != nil {
 		return err
 	}
+	defer done()
+	payload.EmbedURL = embed
+	// The page is served until the process is interrupted, and the files the
+	// comparison made are served with it, so they go when it's interrupted.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		done()
+		os.Exit(130)
+	}()
+	return webdiff.Serve(payload, openBrowser)
+}
+
+// webDiffPayload computes one file's semantic diff between two sources and
+// gathers everything the loopback page serves. A side that lacks the file is
+// left nil, which the page serves as absent: wholly added or wholly removed.
+// When the handler read files, the page serves those files, and done removes
+// the ones the comparison made; the caller calls it once it stops serving.
+func webDiffPayload(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source) (_ webdiff.Payload, done func(), err error) {
+	fc, err := forgerepo.CompareFile(context.Background(), repoDir, reg, path, base, head)
+	if err != nil {
+		return webdiff.Payload{}, nil, err
+	}
+	var once sync.Once
+	closeFC := func() { once.Do(func() { _ = fc.Close() }) }
+	defer func() {
+		if err != nil {
+			closeFC()
+		}
+	}()
 	if !fc.Semantic {
-		return fmt.Errorf("--web needs a semantic handler; %s has none — use plain: forge diff %s", path, path)
+		return webdiff.Payload{}, nil, fmt.Errorf("--web needs a semantic handler; %s has none — drop --web for git's text diff", path)
 	}
 	if !fc.BaseFound && !fc.HeadFound {
-		return fmt.Errorf("%s is not in %s or %s", path, base, head)
+		return webdiff.Payload{}, nil, fmt.Errorf("%s is not in %s or %s", path, base, head)
 	}
 
 	diffJSON, err := json.Marshal(fc.Diff)
 	if err != nil {
-		return fmt.Errorf("encoding diff: %w", err)
+		return webdiff.Payload{}, nil, fmt.Errorf("encoding diff: %w", err)
 	}
 
 	rendererPath, err := ensureRenderer(fc.HandlerID)
 	if err != nil {
-		return err
+		return webdiff.Payload{}, nil, err
 	}
 
 	payload := webdiff.Payload{
@@ -1037,9 +1256,11 @@ func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head 
 		Chunks:     fhr.InstalledRendererChunks(fc.HandlerID),
 		Base:       fc.Base,
 		Head:       fc.Head,
+		BaseFile:   fc.BaseFile,
+		HeadFile:   fc.HeadFile,
 	}
-	addPreviews(&payload, reg, path)
-	return webdiff.Serve(payload, openBrowser)
+	addPreviews(&payload, reg, path, &fc)
+	return payload, closeFC, nil
 }
 
 // addPreviews asks the file's handler for its previews of both sides, when it
@@ -1047,7 +1268,11 @@ func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head 
 // GLB its handler computed the diff over. This is the machine's own compute,
 // with no size ceiling but the machine's. Best effort: a side that fails is
 // left out and said so, and the page still shows the change tree.
-func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string) {
+//
+// When the comparison's sides are files and the previewer takes files too, the
+// previews are files beside them, so neither side nor its preview is held in
+// memory.
+func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string, fc *forgerepo.FileComparison) {
 	h, err := reg.Resolve(path)
 	if err != nil {
 		return
@@ -1072,6 +1297,25 @@ func addPreviews(p *webdiff.Payload, reg *handler.Registry, path string) {
 		return out
 	}
 	p.PreviewType = previewer.PreviewMediaType()
+	if fp, ok := previewer.(handler.FilePreviewer); ok && fc.OnDisk() {
+		convertFile := func(side, in string) string {
+			if in == "" {
+				return ""
+			}
+			out, err := fc.NewFile("preview-" + side)
+			if err == nil {
+				err = fp.PreviewFile(in, out)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "forge: no preview of the %s side of %s: %v\n", side, path, err)
+				return ""
+			}
+			return out
+		}
+		p.PreviewBaseFile = convertFile("base", p.BaseFile)
+		p.PreviewHeadFile = convertFile("head", p.HeadFile)
+		return
+	}
 	p.PreviewBase = convert("base", p.Base)
 	p.PreviewHead = convert("head", p.Head)
 }
@@ -1498,24 +1742,33 @@ func promptConfirm(prompt string) bool {
 	return a == "" || a == "y"
 }
 
-func runSemanticMergeFromIndex(path string, h handler.ForgeHandler) error {
-	readStage := func(stage int) ([]byte, error) {
-		data, err := exec.Command("git", "show", fmt.Sprintf(":%d:%s", stage, path)).Output()
-		if err != nil {
-			return nil, fmt.Errorf("git show :%d:%s: %w", stage, path, err)
-		}
-		return data, nil
-	}
+// mergeSides names the index's three stages the way the merge tool shows them,
+// for messages about one of them.
+var mergeSides = map[int]string{1: "the common ancestor", 2: "the current side", 3: "the incoming side"}
 
-	base, err := readStage(1)
+// readStage reads one of an unmerged path's index stages. A Git LFS pointer is
+// swapped for the file it stands for, so a handler merges files, not pointers.
+func readStage(path string, stage int) ([]byte, error) {
+	data, err := exec.Command("git", "show", fmt.Sprintf(":%d:%s", stage, path)).Output()
+	if err != nil {
+		return nil, fmt.Errorf("git show :%d:%s: %w", stage, path, err)
+	}
+	return forgerepo.ResolveLFS(context.Background(), ".", path, path+" on "+mergeSides[stage], data)
+}
+
+func runSemanticMergeFromIndex(path string, h handler.ForgeHandler) error {
+	base, err := readStage(path, 1)
+	if forgerepo.IsLFSUnavailable(err) {
+		return err
+	}
 	if err != nil {
 		base = nil
 	}
-	ours, err := readStage(2)
+	ours, err := readStage(path, 2)
 	if err != nil {
 		return err
 	}
-	theirs, err := readStage(3)
+	theirs, err := readStage(path, 3)
 	if err != nil {
 		return err
 	}
@@ -1595,13 +1848,13 @@ func openInMergeTool(tool, path string) error {
 }
 
 func extractConflictVersions(path string) (localFile, remoteFile string, err error) {
-	localData, err := exec.Command("git", "show", ":2:"+path).Output()
+	localData, err := readStage(path, 2)
 	if err != nil {
-		return "", "", fmt.Errorf("git show :2:%s: %w", path, err)
+		return "", "", err
 	}
-	remoteData, err := exec.Command("git", "show", ":3:"+path).Output()
+	remoteData, err := readStage(path, 3)
 	if err != nil {
-		return "", "", fmt.Errorf("git show :3:%s: %w", path, err)
+		return "", "", err
 	}
 
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -1730,11 +1983,34 @@ func mergeFile(reg *handler.Registry, args []string) (conflicted bool, err error
 		return false, err
 	}
 
+	// git hands a merge driver the blobs it stores, so for a file kept in Git LFS
+	// the three files are pointers. The handler merges the files they stand for,
+	// and the result goes back as a pointer, because git stores what the driver
+	// writes as the merged blob without running the LFS filter over it.
+	inLFS := false
+	for _, side := range []struct {
+		data *[]byte
+		name string
+	}{{&base, "the common ancestor"}, {&ours, "the current side"}, {&theirs, "the incoming side"}} {
+		if _, ok := forgerepo.ParseLFSPointer(*side.data); !ok {
+			continue
+		}
+		inLFS = true
+		if *side.data, err = forgerepo.ResolveLFS(context.Background(), ".", realPath, realPath+" on "+side.name, *side.data); err != nil {
+			return false, err
+		}
+	}
+
 	merged, ci, err := h.Merge(base, ours, theirs)
 	if err != nil {
 		return false, fmt.Errorf("merge failed: %w", err)
 	}
 
+	if inLFS {
+		if merged, err = forgerepo.CleanLFS(context.Background(), ".", realPath, merged); err != nil {
+			return false, fmt.Errorf("storing the merged %s in Git LFS: %w", realPath, err)
+		}
+	}
 	if err := os.WriteFile(oursPath, merged, 0644); err != nil {
 		return false, fmt.Errorf("writing result to %s: %w", oursPath, err)
 	}
@@ -2451,17 +2727,33 @@ func formatsListCmd() *cobra.Command {
 
 // ── git pass-throughs ────────────────────────────────────────────────────────────────────────────────────
 
+// gitPassthrough is a forge command that is git's: the arguments go to git as
+// they are, and forge exits with git's exit status. git has said what went wrong
+// by the time it fails, so forge adds no error line and no usage text of its own.
 func gitPassthrough(name, short string) *cobra.Command {
 	return &cobra.Command{
 		Use:                name,
 		Short:              short,
 		DisableFlagParsing: true,
+		SilenceErrors:      true,
+		SilenceUsage:       true,
 		RunE: func(_ *cobra.Command, args []string) error {
 			c := exec.Command("git", append([]string{name}, args...)...)
 			c.Stdin = os.Stdin
 			c.Stdout = os.Stdout
 			c.Stderr = os.Stderr
-			return c.Run()
+			err := c.Run()
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				if code := exitErr.ExitCode(); code > 0 {
+					return exitStatus(code)
+				}
+				return exitStatus(1) // killed by a signal: there is no status to pass on
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "forge: %v\n", err)
+			}
+			return err
 		},
 	}
 }

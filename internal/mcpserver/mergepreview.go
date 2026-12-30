@@ -311,10 +311,18 @@ func (s *server) previewStages(ctx context.Context, path string, base, ours, the
 		if err != nil {
 			return st, fmt.Sprintf("%s, the side being %s, could not be read at this path (%v), so nothing was merged for it", side.src.Name, side.role, err)
 		}
+		// A Git LFS pointer is merged as the file it stands for, or not at all.
+		if blob, err = forgerepo.ResolveLFS(ctx, s.root, path, path+" at "+side.src.Name, blob); err != nil {
+			return st, err.Error() + "; nothing was merged for it"
+		}
 		*side.into = blob
 	}
 	if forgerepo.SourceEntry(ctx, s.root, base, path) == "blob" {
 		st.base, _ = forgerepo.GitOutput(ctx, s.root, "show", base.Rev+":"+path)
+		var err error
+		if st.base, err = forgerepo.ResolveLFS(ctx, s.root, path, path+" at "+base.Name, st.base); err != nil {
+			return st, err.Error() + "; nothing was merged for it"
+		}
 	}
 	return st, ""
 }

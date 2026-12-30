@@ -12,6 +12,7 @@ Rules-Requires-Root: no
 Package: forge
 Architecture: amd64 arm64
 Depends: ${misc:Depends}
+Recommends: git-lfs
 Description: Git-based version control CLI for 3D models and game assets
  Forge layers semantic diff and merge on top of git, enabling humans and
  AI tools to clearly see changes in 3D models (glTF), game assets, and
