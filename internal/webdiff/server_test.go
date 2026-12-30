@@ -328,7 +328,7 @@ func TestServesSidesFromFiles(t *testing.T) {
 	p.Base, p.Head = nil, []byte("stale bytes")
 	p.BaseFile = fileT(t, "base.glb", "base from disk")
 	p.HeadFile = fileT(t, "head.glb", "head from a longer file")
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	for path, want := range map[string]string{"/blob/base": "base from disk", "/blob/head": "head from a longer file"} {
 		resp := doGet(t, h, path)
 		body, _ := io.ReadAll(resp.Body)
@@ -340,7 +340,7 @@ func TestServesSidesFromFiles(t *testing.T) {
 		}
 	}
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	if want := `{"base":{"url":"/blob/base","size":14},"head":{"url":"/blob/head","size":23}}`; !strings.Contains(string(body), want) {
+	if want := `{"base":{"url":"blob/base","size":14},"head":{"url":"blob/head","size":23}}`; !strings.Contains(string(body), want) {
 		t.Errorf("app.js missing %s; got:\n%s", want, body)
 	}
 }
@@ -352,7 +352,7 @@ func TestServesAFileSideInRanges(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/blob/head", nil)
 	req.Header.Set("Range", "bytes=2-5")
 	rec := httptest.NewRecorder()
-	withCSP(p.handler()).ServeHTTP(rec, req)
+	withCSP("", p.handler()).ServeHTTP(rec, req)
 	resp := rec.Result()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusPartialContent || string(body) != "2345" || resp.Header.Get("Content-Range") != "bytes 2-5/10" {
@@ -364,7 +364,7 @@ func TestServesAFileSideInRanges(t *testing.T) {
 func TestAFileSideThatHasGoneIsGone(t *testing.T) {
 	p := newTestPayload(t)
 	p.BaseFile = filepath.Join(t.TempDir(), "removed.glb")
-	if resp := doGet(t, withCSP(p.handler()), "/blob/base"); resp.StatusCode != http.StatusGone {
+	if resp := doGet(t, withCSP("", p.handler()), "/blob/base"); resp.StatusCode != http.StatusGone {
 		t.Fatalf("status %d, want 410", resp.StatusCode)
 	}
 }
@@ -374,7 +374,7 @@ func TestServesPreviewsFromFiles(t *testing.T) {
 	p := newTestPayload(t)
 	p.PreviewType = "model/gltf-binary"
 	p.PreviewHeadFile = fileT(t, "preview.glb", "glTF from disk")
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	resp := doGet(t, h, "/preview/head")
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 || string(body) != "glTF from disk" || resp.Header.Get("Content-Type") != "model/gltf-binary" {
@@ -384,7 +384,7 @@ func TestServesPreviewsFromFiles(t *testing.T) {
 		t.Errorf("a missing preview: %d, want 404", resp.StatusCode)
 	}
 	js, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	if want := `previews: {"base":null,"head":{"url":"/preview/head","size":14}}`; !strings.Contains(string(js), want) {
+	if want := `previews: {"base":null,"head":{"url":"preview/head","size":14}}`; !strings.Contains(string(js), want) {
 		t.Errorf("app.js missing %s; got:\n%s", want, js)
 	}
 }

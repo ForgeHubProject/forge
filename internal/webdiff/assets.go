@@ -104,7 +104,6 @@ func (p Payload) blobsJSON() string {
 	if s := p.head(); s.present() {
 		blobs["head"] = &blobRef{URL: "blob/head", Size: s.size()}
 	}
-	}
 	b, err := json.Marshal(blobs)
 	if err != nil {
 		return `{"base":null,"head":null}`
@@ -126,7 +125,6 @@ func (p Payload) previewsJS() string {
 	}
 	if s := p.previewHead(); s.present() {
 		previews["head"] = &blobRef{URL: "preview/head", Size: s.size()}
-	}
 	}
 	b, err := json.Marshal(previews)
 	if err != nil {
