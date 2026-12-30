@@ -757,10 +757,11 @@ func TestShowWebServesTheCommitsOwnChange(t *testing.T) {
 		t.Helper()
 		commit := gitOutputT(t, repo, "rev-parse", rev)
 		b, h := commitSources(context.Background(), repo, rev, commit)
-		p, err := webDiffPayload(repo, defaultRegistry(), path, b, h)
+		p, done, err := webDiffPayload(repo, defaultRegistry(), path, b, h)
 		if err != nil {
 			t.Fatalf("%s %s: %v", rev, path, err)
 		}
+		defer done()
 		return p.Base, p.Head, p.Compare, string(p.DiffJSON)
 	}
 

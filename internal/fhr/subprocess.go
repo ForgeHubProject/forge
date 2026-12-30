@@ -97,6 +97,37 @@ func (h *SubprocessHandler) Diff(base, head handler.Blob) (handler.StructuredDif
 	return diff, nil
 }
 
+// TakesFiles implements handler.FileDiffer: the binary speaks protocol 1.1's
+// `call`, so it can be handed files by path.
+func (h *SubprocessHandler) TakesFiles() bool { return h.speaksCall() }
+
+// DiffFiles implements handler.FileDiffer. A binary that can't take files is
+// given their bytes instead, read here, so the call is safe on any handler.
+func (h *SubprocessHandler) DiffFiles(base, head string) (handler.StructuredDiff, error) {
+	if !h.speaksCall() {
+		b, err := readSide(base)
+		if err != nil {
+			return handler.StructuredDiff{}, err
+		}
+		hd, err := readSide(head)
+		if err != nil {
+			return handler.StructuredDiff{}, err
+		}
+		return h.Diff(b, hd)
+	}
+	var diff handler.StructuredDiff
+	err := h.callFiles("diff", nil, &diff, []string{base, head}, "")
+	return diff, err
+}
+
+// readSide reads one side's file, "" being a side with none.
+func readSide(path string) (handler.Blob, error) {
+	if path == "" {
+		return nil, nil
+	}
+	return os.ReadFile(path)
+}
+
 // Merge implements handler.ForgeHandler.
 func (h *SubprocessHandler) Merge(base, ours, theirs handler.Blob) (handler.Blob, *handler.ConflictInfo, error) {
 	if h.speaksCall() {
@@ -294,6 +325,23 @@ type subprocessPreviewer struct {
 }
 
 func (p subprocessPreviewer) PreviewMediaType() string { return p.mediaType }
+
+// PreviewFile implements handler.FilePreviewer: the preview of the file at in,
+// written to out. A binary that can't take files is given the bytes instead.
+func (p subprocessPreviewer) PreviewFile(in, out string) error {
+	if p.h.speaksCall() {
+		return p.h.callFiles("preview", nil, nil, []string{in}, out)
+	}
+	blob, err := readSide(in)
+	if err != nil {
+		return err
+	}
+	preview, err := p.Preview(blob)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(out, preview, 0o600)
+}
 
 func (p subprocessPreviewer) Preview(blob handler.Blob) (handler.Blob, error) {
 	if p.h.speaksCall() {
@@ -516,20 +564,32 @@ func (h *SubprocessHandler) callFiles(op string, params map[string]any, result a
 // takes it for one a killed forge left behind.
 const callStaleAfter = 24 * time.Hour
 
+// workPrefixes name the directories forge makes under CallTempRoot: one per
+// call ("call-"), and one per comparison for the revisions it streams out of
+// git ("files-", forgerepo).
+var workPrefixes = []string{"call-", "files-"}
+
 // callDir makes a directory for one call's files, under CallTempRoot.
-func callDir() (string, error) {
+func callDir() (string, error) { return WorkDir("call-") }
+
+// WorkDir makes a directory of forge's own under CallTempRoot, its name
+// prefix (one of workPrefixes) and a random suffix. First it removes any of
+// forge's directories there that a killed forge left behind more than
+// callStaleAfter ago; one younger may be another forge's, still in use.
+func WorkDir(prefix string) (string, error) {
 	root := CallTempRoot()
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", fmt.Errorf("making %s: %w", root, err)
 	}
-	if old, _ := filepath.Glob(filepath.Join(root, "call-*")); len(old) > 0 {
+	for _, p := range workPrefixes {
+		old, _ := filepath.Glob(filepath.Join(root, p+"*"))
 		for _, d := range old {
 			if st, err := os.Stat(d); err == nil && time.Since(st.ModTime()) > callStaleAfter {
 				_ = os.RemoveAll(d)
 			}
 		}
 	}
-	return os.MkdirTemp(root, "call-")
+	return os.MkdirTemp(root, prefix)
 }
 
 // CallTempRoot is where forge puts the files it hands a handler: forge's own

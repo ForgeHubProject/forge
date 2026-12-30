@@ -139,21 +139,32 @@ func ResolveLFS(ctx context.Context, repoDir, path, what string, data []byte) ([
 	if !ok {
 		return data, nil
 	}
+	var out bytes.Buffer
+	if err := smudge(ctx, repoDir, path, what, ptr, data, &out); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// smudge writes the file ptr stands for to w, through `git lfs smudge`: the
+// work ResolveLFS describes, for a caller that wants the file somewhere other
+// than in memory. pointer is the pointer's own text, which git-lfs reads.
+func smudge(ctx context.Context, repoDir, path, what string, ptr LFSPointer, pointer []byte, w io.Writer) error {
 	unavailable := func(reason, fix string) error {
 		return &LFSUnavailableError{What: what, Pointer: ptr, Reason: reason, Fix: fix}
 	}
 
 	c := exec.CommandContext(ctx, "git", "lfs", "smudge", "--", path)
 	c.Dir = repoDir
-	c.Stdin = bytes.NewReader(data)
-	var out bytes.Buffer
-	c.Stdout = &out
+	c.Stdin = bytes.NewReader(pointer)
+	out := &headWriter{w: w}
+	c.Stdout = out
 	stderr, err := c.StderrPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.Start(); err != nil {
-		return nil, fmt.Errorf("running git lfs smudge: %w", err)
+		return fmt.Errorf("running git lfs smudge: %w", err)
 	}
 	var msg []string
 	sc := bufio.NewScanner(stderr)
@@ -171,25 +182,53 @@ func ResolveLFS(ctx context.Context, repoDir, path, what string, data []byte) ([
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
+		}
+		if out.err != nil {
+			return fmt.Errorf("writing %s: %w", what, out.err)
 		}
 		all := strings.Join(msg, "\n")
 		if strings.Contains(all, "'lfs' is not a git command") {
-			return nil, unavailable("git-lfs is not installed, so only its pointer is here",
+			return unavailable("git-lfs is not installed, so only its pointer is here",
 				"install git-lfs (https://git-lfs.com) and run `git lfs install`, then try again")
 		}
-		return nil, unavailable("git-lfs could not download it: "+lfsErrorLine(msg),
+		return unavailable("git-lfs could not download it: "+lfsErrorLine(msg),
 			"check that the remote is reachable and that you are signed in to it, then try again")
 	}
-	if again, still := ParseLFSPointer(out.Bytes()); still && again.OID == ptr.OID {
-		if LFSSkipSmudge() {
-			return nil, unavailable("GIT_LFS_SKIP_SMUDGE is set, so git-lfs did not download it",
-				"run the command again with GIT_LFS_SKIP_SMUDGE unset")
+	// git-lfs hands the pointer back unchanged when it was told not to download.
+	if out.n <= lfsPointerMax {
+		if again, still := ParseLFSPointer(out.head); still && again.OID == ptr.OID {
+			if LFSSkipSmudge() {
+				return unavailable("GIT_LFS_SKIP_SMUDGE is set, so git-lfs did not download it",
+					"run the command again with GIT_LFS_SKIP_SMUDGE unset")
+			}
+			return unavailable("git-lfs did not download it: lfs.fetchinclude or lfs.fetchexclude leaves it out",
+				"change that setting to take it in, then try again")
 		}
-		return nil, unavailable("git-lfs did not download it: lfs.fetchinclude or lfs.fetchexclude leaves it out",
-			"change that setting to take it in, then try again")
 	}
-	return out.Bytes(), nil
+	return nil
+}
+
+// headWriter passes everything on to w, counting it and keeping the first
+// lfsPointerMax+1 bytes: enough to tell a pointer git-lfs handed back from the
+// file, without holding the file.
+type headWriter struct {
+	w    io.Writer
+	n    int64
+	head []byte
+	err  error // the first error w returned
+}
+
+func (h *headWriter) Write(p []byte) (int, error) {
+	if room := lfsPointerMax + 1 - len(h.head); room > 0 {
+		h.head = append(h.head, p[:min(room, len(p))]...)
+	}
+	n, err := h.w.Write(p)
+	h.n += int64(n)
+	if err != nil && h.err == nil {
+		h.err = err
+	}
+	return n, err
 }
 
 // lfsErrorLine picks the line of git-lfs's output that says what went wrong.

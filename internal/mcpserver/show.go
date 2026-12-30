@@ -132,6 +132,7 @@ func (s *server) show(ctx context.Context, _ *mcp.CallToolRequest, in showIn) (*
 	for _, path := range files {
 		entry := showFile{Path: path}
 		fc, err := forgerepo.CompareFile(ctx, s.root, reg, path, base, head)
+		_ = fc.Close() // only the diff is used, and it's in hand
 		switch {
 		case err != nil:
 			// One file forge cannot read does not cost the rest of the commit —

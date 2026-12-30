@@ -490,7 +490,11 @@ exit 0 on success, 1 on error
 stdout: { "name": "gltf", "version": "1.2.0", "formats": [".glb", ".gltf"] }
 ```
 
-Binary blobs are base64-encoded to keep the transport pure JSON. For very large files, a future protocol version may switch to a length-prefixed binary framing — the `info` response includes a `protocol` version field for forward compatibility.
+In these subcommands, protocol 1.0, binary blobs are base64-encoded inside the JSON. A handler whose `info` reports `"protocol": "1.1"` also answers `forge-handler-<name> call`, which takes the files by path instead (FHR SPEC §7), and forge uses it whenever the handler offers it:
+
+- **forge loads no file into memory.** It hands over the file the bytes already sit in: the working tree's own file, or the copy git-lfs keeps in its local store for a file kept in Git LFS.
+- **Revisions:** only a revision's blob, which git keeps compressed, is streamed out to a file of forge's own, under `~/.cache/forge/tmp` (not `/tmp`, which is often held in memory). It is removed when forge is done with it.
+- **`--web`:** `forge diff --web` and `forge show --web` serve those same files to the page, with range requests.
 
 Handlers that cannot implement `merge` return `exit 1` with `{ "error": "not supported" }`. Forge falls back to "pick a side", the same as plain git today. `diff` alone is already a massive improvement over "Binary files differ."
 
