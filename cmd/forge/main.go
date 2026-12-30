@@ -110,8 +110,34 @@ func rootCmd() *cobra.Command {
 		// Git LFS is git-lfs's: forge lfs track, forge lfs pull, forge lfs migrate
 		// and the rest are git lfs's own commands.
 		gitPassthrough("lfs", "Work with Git LFS files (delegates to git lfs)"),
+		completionCmd(),
 	)
 	return root
+}
+
+// ── forge completion ───────────────────────────────────────────────────────────────────────────────────
+//
+// Generate shell completions for forge.
+//
+//	forge completion bash > ~/.bash_completion.d/forge
+//	forge completion zsh > ~/.zsh/complete/_forge
+//
+func completionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "completion [bash|zsh]",
+		Short: "Generate shell completions for forge",
+		Args:  cobra.ExactArgs(1),
+		ValidArgs: []string{"bash", "zsh"},
+		RunE: func(_ *cobra.Command, args []string) error {
+			switch args[0] {
+			case "bash":
+				return rootCmd().GenBashCompletion(os.Stdout)
+			case "zsh":
+				return rootCmd().GenZshCompletion(os.Stdout)
+			}
+			return fmt.Errorf("unknown shell: %s", args[0])
+		},
+	}
 }
 
 // ── forge init ──────────────────────────────────────────────────────────────────────────────────────

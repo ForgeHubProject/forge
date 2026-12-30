@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: forge-config
+  labels:
+    app: forge
+data:
+  # Core configuration — these can be overridden via env vars at deploy time
+  DATABASE_URL: "file:/data/forgehub.db"
+  JWT_SECRET: "<REPLACE_WITH_SECURE_RANDOM>"
+  PORT: "3001"
+  GIT_STORAGE_ROOT: "/data/git-storage"
+  FORGEHUB_CI_ROOT: "/ci"
+
+  # SSH settings
+  FORGEHUB_SSH_PORT: "2222"
+  FORGEHUB_SSH_PUBLIC_PORT: "22"
+  FORGEHUB_SSH_HOST: ""
+  FORGEHUB_SSH_FORWARD_KEY: ""
+
+  # Service policy
+  FORGEHUB_REGISTRATION: "open"
+  PUBLIC_URL: "https://forgehubcode.com"
+
+  # Email
+  SMTP_URL: ""
+  MAIL_FROM: ""
+  UNSUBSCRIBE_SECRET: "<REPLACE_WITH_RANDOM>"
+
+  # CI
+  FORGEHUB_CI: "false"
+  CI_JOB_TIMEOUT: "300"
+  CI_MAX_LOG_BYTES: "10485760"
+
+  # Limits
+  AVATAR_MAX_BYTES: "10485760"
+  FORGEHUB_RAWBLOB_MAX_BYTES: "10485760"
+  FORGEHUB_HANDLER_MAX_BYTES: "10485760"
+
+  # Feature flags
+  FORGEHUB_LFS: "off"
+  FORGEHUB_LFS_MAX_OBJECT_BYTES: "10485760"
