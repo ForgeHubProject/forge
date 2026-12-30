@@ -391,3 +391,6 @@ go.work
 # End of https://www.toptal.com/developers/gitignore/api/go,archlinuxpackages,git
 **/pkg/**
 **forge-**
+
+# local build output
+/forge
