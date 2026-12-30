@@ -38,7 +38,7 @@ func doGet(t *testing.T, h http.Handler, path string) *http.Response {
 
 func TestRoutes(t *testing.T) {
 	p := newTestPayload(t)
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 
 	cases := []struct {
 		path         string
@@ -74,14 +74,14 @@ func TestRoutes(t *testing.T) {
 func TestIndexMetaNamesWhatIsCompared(t *testing.T) {
 	p := newTestPayload(t)
 	p.Compare = "HEAD~1 → the working tree"
-	body, _ := io.ReadAll(doGet(t, withCSP(p.handler()), "/").Body)
+	body, _ := io.ReadAll(doGet(t, withCSP("", p.handler()), "/").Body)
 	if !strings.Contains(string(body), "comparing HEAD~1 → the working tree") {
 		t.Errorf("header does not say what is compared; got:\n%s", string(body))
 	}
 
 	// With nothing to say, the header stays as it was.
 	p.Compare = ""
-	body, _ = io.ReadAll(doGet(t, withCSP(p.handler()), "/").Body)
+	body, _ = io.ReadAll(doGet(t, withCSP("", p.handler()), "/").Body)
 	got := string(body)
 	if !strings.Contains(got, "handler: "+p.HandlerID+" · computed locally by forge") {
 		t.Errorf("unexpected header without a comparison; got:\n%s", got)
@@ -93,7 +93,7 @@ func TestIndexMetaNamesWhatIsCompared(t *testing.T) {
 
 func TestCSPHeaderPresent(t *testing.T) {
 	p := newTestPayload(t)
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	resp := doGet(t, h, "/")
 	csp := resp.Header.Get("Content-Security-Policy")
 	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "script-src 'self'") {
@@ -117,7 +117,7 @@ func TestCSPHeaderPresent(t *testing.T) {
 // them must not allow inline or blob: scripts on the page itself.
 func TestCSPAllowsDecoderWorkers(t *testing.T) {
 	p := newTestPayload(t)
-	csp := doGet(t, withCSP(p.handler()), "/").Header.Get("Content-Security-Policy")
+	csp := doGet(t, withCSP("", p.handler()), "/").Header.Get("Content-Security-Policy")
 	directives := map[string]string{}
 	for _, d := range strings.Split(csp, ";") {
 		name, value, _ := strings.Cut(strings.TrimSpace(d), " ")
@@ -137,12 +137,12 @@ func TestCSPAllowsDecoderWorkers(t *testing.T) {
 // size as "nothing here" silently drops a side forge is really serving.
 func TestAppJSReportsRealBlobSizes(t *testing.T) {
 	p := newTestPayload(t) // Base "base-bytes" (10), Head "head-bytes" (10)
-	body, _ := io.ReadAll(doGet(t, withCSP(p.handler()), "/app.js").Body)
+	body, _ := io.ReadAll(doGet(t, withCSP("", p.handler()), "/app.js").Body)
 	got := string(body)
 
 	for _, want := range []string{
-		`"base":{"url":"/blob/base","size":10}`,
-		`"head":{"url":"/blob/head","size":10}`,
+		`"base":{"url":"blob/base","size":10}`,
+		`"head":{"url":"blob/head","size":10}`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("app.js missing %s; got:\n%s", want, got)
@@ -157,7 +157,7 @@ func TestAppJSSizesMatchServedBytes(t *testing.T) {
 	p := newTestPayload(t)
 	p.Base = make([]byte, 4096)
 	p.Head = make([]byte, 1234)
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
 	if !strings.Contains(string(body), `"size":4096`) || !strings.Contains(string(body), `"size":1234`) {
@@ -179,19 +179,19 @@ func TestAppJSSizesMatchServedBytes(t *testing.T) {
 func TestAppJSReportsMissingSideAsNull(t *testing.T) {
 	p := newTestPayload(t)
 	p.Base = nil
-	body, _ := io.ReadAll(doGet(t, withCSP(p.handler()), "/app.js").Body)
+	body, _ := io.ReadAll(doGet(t, withCSP("", p.handler()), "/app.js").Body)
 	got := string(body)
 	if !strings.Contains(got, `"base":null`) {
 		t.Errorf("absent base should be null; got:\n%s", got)
 	}
-	if !strings.Contains(got, `"head":{"url":"/blob/head"`) {
+	if !strings.Contains(got, `"head":{"url":"blob/head"`) {
 		t.Errorf("present head should still be described; got:\n%s", got)
 	}
 }
 
 func TestUnknownPath404(t *testing.T) {
 	p := newTestPayload(t)
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	if resp := doGet(t, h, "/secret"); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown path status = %d, want 404", resp.StatusCode)
 	}
@@ -200,7 +200,7 @@ func TestUnknownPath404(t *testing.T) {
 func TestNilBlob404(t *testing.T) {
 	p := newTestPayload(t)
 	p.Base = nil
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	if resp := doGet(t, h, "/blob/base"); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("nil blob status = %d, want 404", resp.StatusCode)
 	}
@@ -219,7 +219,7 @@ func TestServesChunksWhenPresent(t *testing.T) {
 		}
 		p.Chunks["renderer-gltf-scene-"+chunk+".js"] = path
 	}
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 
 	for _, chunk := range []string{"3d", "ktx2", "draco"} {
 		resp := doGet(t, h, "/renderer-gltf-scene-"+chunk+".js")
@@ -238,7 +238,7 @@ func TestServesChunksWhenPresent(t *testing.T) {
 
 func TestNoChunkRoutesWhenAbsent(t *testing.T) {
 	p := newTestPayload(t) // no Chunks
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	for _, chunk := range []string{"3d", "ktx2", "draco"} {
 		if resp := doGet(t, h, "/renderer-gltf-scene-"+chunk+".js"); resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("expected 404 with no %s chunk, got %d", chunk, resp.StatusCode)
@@ -259,7 +259,7 @@ func withPreviews(p Payload) Payload {
 // handler said they are, and the page's mount names their real sizes.
 func TestServesPreviewsWhenPresent(t *testing.T) {
 	p := withPreviews(newTestPayload(t))
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	for path, want := range map[string]string{"/preview/base": "glTF-base", "/preview/head": "glTF-head-longer"} {
 		resp := doGet(t, h, path)
 		body, _ := io.ReadAll(resp.Body)
@@ -271,7 +271,7 @@ func TestServesPreviewsWhenPresent(t *testing.T) {
 		}
 	}
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	want := `previews: {"base":{"url":"/preview/base","size":9},"head":{"url":"/preview/head","size":16}}`
+	want := `previews: {"base":{"url":"preview/base","size":9},"head":{"url":"preview/head","size":16}}`
 	if !strings.Contains(string(body), want) {
 		t.Errorf("app.js missing %s; got:\n%s", want, body)
 	}
@@ -281,9 +281,9 @@ func TestServesPreviewsWhenPresent(t *testing.T) {
 func TestPreviewMissingSideIsNull(t *testing.T) {
 	p := withPreviews(newTestPayload(t))
 	p.PreviewBase = nil
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	if !strings.Contains(string(body), `previews: {"base":null,"head":{"url":"/preview/head","size":16}}`) {
+	if !strings.Contains(string(body), `previews: {"base":null,"head":{"url":"preview/head","size":16}}`) {
 		t.Errorf("app.js should report the failed side as null; got:\n%s", body)
 	}
 	if resp := doGet(t, h, "/preview/base"); resp.StatusCode != 404 {
@@ -296,7 +296,7 @@ func TestPreviewMissingSideIsNull(t *testing.T) {
 // route to ask for one.
 func TestNoPreviewsWhenAbsent(t *testing.T) {
 	p := newTestPayload(t)
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
 	if !strings.Contains(string(body), "previews: undefined") {
 		t.Errorf("app.js should pass no previews; got:\n%s", body)
@@ -305,7 +305,7 @@ func TestNoPreviewsWhenAbsent(t *testing.T) {
 		t.Errorf("/preview/head: %d, want 404", resp.StatusCode)
 	}
 	p.PreviewType = "model/gltf-binary" // declared, but both sides failed
-	body, _ = io.ReadAll(doGet(t, withCSP(p.handler()), "/app.js").Body)
+	body, _ = io.ReadAll(doGet(t, withCSP("", p.handler()), "/app.js").Body)
 	if !strings.Contains(string(body), "previews: undefined") {
 		t.Errorf("app.js should pass no previews when none were made; got:\n%s", body)
 	}
@@ -328,7 +328,7 @@ func TestServesSidesFromFiles(t *testing.T) {
 	p.Base, p.Head = nil, []byte("stale bytes")
 	p.BaseFile = fileT(t, "base.glb", "base from disk")
 	p.HeadFile = fileT(t, "head.glb", "head from a longer file")
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	for path, want := range map[string]string{"/blob/base": "base from disk", "/blob/head": "head from a longer file"} {
 		resp := doGet(t, h, path)
 		body, _ := io.ReadAll(resp.Body)
@@ -340,7 +340,7 @@ func TestServesSidesFromFiles(t *testing.T) {
 		}
 	}
 	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	if want := `{"base":{"url":"/blob/base","size":14},"head":{"url":"/blob/head","size":23}}`; !strings.Contains(string(body), want) {
+	if want := `{"base":{"url":"blob/base","size":14},"head":{"url":"blob/head","size":23}}`; !strings.Contains(string(body), want) {
 		t.Errorf("app.js missing %s; got:\n%s", want, body)
 	}
 }
@@ -352,7 +352,7 @@ func TestServesAFileSideInRanges(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/blob/head", nil)
 	req.Header.Set("Range", "bytes=2-5")
 	rec := httptest.NewRecorder()
-	withCSP(p.handler()).ServeHTTP(rec, req)
+	withCSP("", p.handler()).ServeHTTP(rec, req)
 	resp := rec.Result()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusPartialContent || string(body) != "2345" || resp.Header.Get("Content-Range") != "bytes 2-5/10" {
@@ -364,7 +364,7 @@ func TestServesAFileSideInRanges(t *testing.T) {
 func TestAFileSideThatHasGoneIsGone(t *testing.T) {
 	p := newTestPayload(t)
 	p.BaseFile = filepath.Join(t.TempDir(), "removed.glb")
-	if resp := doGet(t, withCSP(p.handler()), "/blob/base"); resp.StatusCode != http.StatusGone {
+	if resp := doGet(t, withCSP("", p.handler()), "/blob/base"); resp.StatusCode != http.StatusGone {
 		t.Fatalf("status %d, want 410", resp.StatusCode)
 	}
 }
@@ -374,7 +374,7 @@ func TestServesPreviewsFromFiles(t *testing.T) {
 	p := newTestPayload(t)
 	p.PreviewType = "model/gltf-binary"
 	p.PreviewHeadFile = fileT(t, "preview.glb", "glTF from disk")
-	h := withCSP(p.handler())
+	h := withCSP("", p.handler())
 	resp := doGet(t, h, "/preview/head")
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 || string(body) != "glTF from disk" || resp.Header.Get("Content-Type") != "model/gltf-binary" {
@@ -384,7 +384,7 @@ func TestServesPreviewsFromFiles(t *testing.T) {
 		t.Errorf("a missing preview: %d, want 404", resp.StatusCode)
 	}
 	js, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
-	if want := `previews: {"base":null,"head":{"url":"/preview/head","size":14}}`; !strings.Contains(string(js), want) {
+	if want := `previews: {"base":null,"head":{"url":"preview/head","size":14}}`; !strings.Contains(string(js), want) {
 		t.Errorf("app.js missing %s; got:\n%s", want, js)
 	}
 }

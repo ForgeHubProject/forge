@@ -1036,7 +1036,24 @@ and a filename, and to name a path the working tree does not have.`,
 	}
 	cmd.Flags().Bool("web", false, "Render the diff in a local browser using the format's FHR renderer")
 	cmd.Flags().Bool("no-open", false, "With --web, print the URL but do not launch a browser")
+	cmd.Flags().String("embed", "", "With --web, show the diff on this ForgeHub page instead of forge's own tab: the address the Tier L panel gives")
 	return cmd
+}
+
+// webFlags reads --web's companions: whether to open a browser, and the
+// ForgeHub page to show the diff on (--embed), which needs --web.
+func webFlags(cmd *cobra.Command, web bool) (open bool, embed string, err error) {
+	noOpen, _ := cmd.Flags().GetBool("no-open")
+	embed, _ = cmd.Flags().GetString("embed")
+	if embed != "" {
+		if !web {
+			return false, "", fmt.Errorf("--embed shows a --web diff on a ForgeHub page; add --web")
+		}
+		if err := webdiff.CheckEmbedURL(embed); err != nil {
+			return false, "", err
+		}
+	}
+	return !noOpen, embed, nil
 }
 
 func runDiff(cmd *cobra.Command, args []string) error {
@@ -1070,12 +1087,16 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	// cannot get, say — is not a usage error, and usage text would bury why.
 	cmd.SilenceUsage = true
 
-	if web, _ := cmd.Flags().GetBool("web"); web {
+	web, _ := cmd.Flags().GetBool("web")
+	open, embed, err := webFlags(cmd, web)
+	if err != nil {
+		return err
+	}
+	if web {
 		if len(paths) != 1 {
 			return fmt.Errorf("forge diff --web needs exactly one file to render")
 		}
-		noOpen, _ := cmd.Flags().GetBool("no-open")
-		return diffFileWeb(repoDir, reg, paths[0], base, head, !noOpen)
+		return diffFileWeb(repoDir, reg, paths[0], base, head, open, embed)
 	}
 
 	if len(paths) > 0 {
@@ -1144,12 +1165,15 @@ func diffFile(repoDir string, reg *handler.Registry, path string, base, head for
 // diffFileWeb computes the semantic diff locally and serves it to a loopback
 // browser page rendered by the format's FHR renderer bundle (SPEC-RENDERING §3b).
 // forge diff --web and forge show --web both end here.
-func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool) error {
+//
+// embed, when set, is the ForgeHub page to show it on instead (ForgeHub#357).
+func diffFileWeb(repoDir string, reg *handler.Registry, path string, base, head forgerepo.Source, openBrowser bool, embed string) error {
 	payload, done, err := webDiffPayload(repoDir, reg, path, base, head)
 	if err != nil {
 		return err
 	}
 	defer done()
+	payload.EmbedURL = embed
 	// The page is served until the process is interrupted, and the files the
 	// comparison made are served with it, so they go when it's interrupted.
 	stop := make(chan os.Signal, 1)

@@ -51,6 +51,7 @@ one change forge diff has no revision to name.`,
 	}
 	cmd.Flags().Bool("web", false, "Render one file's change in a local browser using the format's FHR renderer")
 	cmd.Flags().Bool("no-open", false, "With --web, print the URL but do not launch a browser")
+	cmd.Flags().String("embed", "", "With --web, show the diff on this ForgeHub page instead of forge's own tab: the address the Tier L panel gives")
 	return cmd
 }
 
@@ -87,6 +88,10 @@ func runShow(cmd *cobra.Command, args []string) error {
 	base, head := commitSources(context.Background(), repoDir, revs[0], commit)
 
 	web, _ := cmd.Flags().GetBool("web")
+	open, embed, err := webFlags(cmd, web)
+	if err != nil {
+		return err
+	}
 	if web && len(paths) != 1 {
 		return fmt.Errorf("forge show --web needs exactly one file to render")
 	}
@@ -104,8 +109,7 @@ func runShow(cmd *cobra.Command, args []string) error {
 		case 0:
 			return fmt.Errorf("%s did not change %s", revs[0], rawPaths[0])
 		case 1:
-			noOpen, _ := cmd.Flags().GetBool("no-open")
-			return diffFileWeb(repoDir, defaultRegistry(), files[0], base, head, !noOpen)
+			return diffFileWeb(repoDir, defaultRegistry(), files[0], base, head, open, embed)
 		default:
 			return fmt.Errorf("forge show --web needs exactly one file to render; %s changed %d under %s",
 				revs[0], len(files), rawPaths[0])

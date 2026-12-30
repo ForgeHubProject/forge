@@ -6,12 +6,16 @@
 package webdiff
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 )
 
 // Payload is everything the local page needs to render one file's diff.
@@ -36,8 +40,15 @@ type Payload struct {
 	// PreviewType is their media type, "" when there are none.
 	PreviewType              string
 	PreviewBase, PreviewHead []byte
+
 	// The previews as files, likewise.
 	PreviewBaseFile, PreviewHeadFile string
+
+	// EmbedURL, when set, is the ForgeHub page that shows this diff in a frame
+	// (ForgeHub#357): Serve opens it, with this server's address in the
+	// fragment, instead of its own page, and only that page's origin may frame
+	// this one. Empty: forge's own tab, which nothing may frame.
+	EmbedURL string
 }
 
 // source is one byte source the page serves: a file on disk when path is
@@ -66,27 +77,114 @@ func (s source) size() int64 {
 	return st.Size()
 }
 
+// embedOrigin is the origin of EmbedURL ("https://forgehub.example"), or ""
+// when there is none.
+func (p Payload) embedOrigin() string {
+	if p.EmbedURL == "" {
+		return ""
+	}
+	u, err := url.Parse(p.EmbedURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// CheckEmbedURL says what's wrong with a page to show the diff in, or nil:
+// it has to be an http(s) address with a host, since its origin is the one
+// allowed to frame forge's page.
+func CheckEmbedURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("--embed needs the address of a web page, such as https://forgehub.example/owner/repo/commit/abc, not %q", raw)
+	}
+	return nil
+}
+
 // Serve starts the loopback server, prints the URL, tries to open a browser,
 // and blocks serving requests until the process is interrupted.
+//
+// The page lives under a path no one else knows, a random token, and answers
+// only requests addressed to this server by its loopback name. So another
+// site the browser has open can't read the diff: it can't guess the path, and
+// a name it controls that resolves to 127.0.0.1 (DNS rebinding) is turned away.
 func Serve(p Payload, openBrowser bool) error {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("starting local server: %w", err)
 	}
-	url := fmt.Sprintf("http://%s/", ln.Addr().String())
+	token, err := newToken()
+	if err != nil {
+		return err
+	}
+	addr := ln.Addr().String()
+	page := fmt.Sprintf("http://%s/%s/", addr, token)
 
-	srv := &http.Server{Handler: withCSP(p.handler())}
+	srv := &http.Server{Handler: guard(addr, token, withCSP(p.embedOrigin(), p.handler()))}
 
 	subject := p.FilePath
 	if p.Compare != "" {
 		subject += " (" + p.Compare + ")"
 	}
-	fmt.Printf("forge diff for %s — computed locally, served at:\n\n    %s\n\n", subject, url)
+	if p.EmbedURL != "" {
+		shown := p.EmbedURL + "#" + EmbedFragment(page, p.FilePath)
+		fmt.Printf("forge diff for %s — computed locally, shown on:\n\n    %s\n\nand served at:\n\n    %s\n\n", subject, p.EmbedURL, page)
+		fmt.Println("Press Ctrl-C to stop.")
+		if openBrowser {
+			tryOpen(shown)
+		}
+		return srv.Serve(ln)
+	}
+	fmt.Printf("forge diff for %s — computed locally, served at:\n\n    %s\n\n", subject, page)
 	fmt.Println("Press Ctrl-C to stop.")
 	if openBrowser {
-		tryOpen(url)
+		tryOpen(page)
 	}
 	return srv.Serve(ln)
+}
+
+// EmbedFragment is what forge adds to the ForgeHub page it opens: its own
+// page's address and the file it shows. A fragment never leaves the browser,
+// so ForgeHub's server never learns the token.
+func EmbedFragment(page, path string) string {
+	return "forge=" + url.QueryEscape(page) + "&path=" + url.QueryEscape(path)
+}
+
+// newToken is the path a page is served under: 128 random bits.
+func newToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("making the page's token: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// guard answers only requests to this server's own loopback address, under
+// /<token>/; everything else is not found. "/<token>" alone is sent on to
+// "/<token>/", so the page's relative addresses resolve under it.
+func guard(addr, token string, next http.Handler) http.Handler {
+	_, port, _ := net.SplitHostPort(addr)
+	hosts := map[string]bool{addr: true, "localhost:" + port: true}
+	prefix := "/" + token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hosts[r.Host] {
+			http.Error(w, "this server answers only to its own loopback address", http.StatusMisdirectedRequest)
+			return
+		}
+		if r.URL.Path == prefix {
+			http.Redirect(w, r, prefix+"/", http.StatusMovedPermanently)
+			return
+		}
+		rest, ok := strings.CutPrefix(r.URL.Path, prefix+"/")
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/" + rest
+		r2.URL.RawPath = ""
+		next.ServeHTTP(w, r2)
+	})
 }
 
 func (p Payload) handler() http.Handler {
@@ -107,7 +205,7 @@ func (p Payload) handler() http.Handler {
 
 	mux.HandleFunc("/app.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		fmt.Fprintf(w, appJS, jsString(mode), p.blobsJSON(), p.previewsJS())
+		fmt.Fprintf(w, appJS, jsString(mode), p.blobsJSON(), p.previewsJS(), jsString(p.embedOrigin()))
 	})
 
 	mux.HandleFunc("/renderer.js", func(w http.ResponseWriter, r *http.Request) {
@@ -196,10 +294,17 @@ func serveTyped(s source, contentType string) http.HandlerFunc {
 // WebAssembly compilation too) permit that. Neither is a way out: code built
 // at runtime and a blob: worker both run under this same policy, connect-src
 // included. The page itself still runs no inline or blob: script.
-func withCSP(next http.Handler) http.Handler {
-	const csp = "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; " +
+//
+// frame-ancestors: only the ForgeHub page the diff was opened for may frame
+// it (embedOrigin), and nothing may when there is none.
+func withCSP(embedOrigin string, next http.Handler) http.Handler {
+	ancestors := "'none'"
+	if embedOrigin != "" {
+		ancestors = embedOrigin
+	}
+	csp := "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; " +
 		"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; " +
-		"base-uri 'none'; form-action 'none'"
+		"base-uri 'none'; form-action 'none'; frame-ancestors " + ancestors
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", csp)
 		w.Header().Set("X-Content-Type-Options", "nosniff")

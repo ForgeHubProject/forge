@@ -34,20 +34,22 @@ const indexHTML = `<!doctype html>
   <span class="meta">%s</span>
 </header>
 <main><div id="root"></div></main>
-<script type="module" src="/app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>`
 
-// appJS mounts the renderer bundle against the locally-computed diff.
-// Three %s: the mode as a JSON-quoted string, the blobs object, and the
-// previews object (or undefined).
-const appJS = `import bundle from "/renderer.js";
+// appJS mounts the renderer bundle against the locally-computed diff. Every
+// address is relative, so the page works under its token path.
+// Four %s: the mode as a JSON-quoted string, the blobs object, the previews
+// object (or undefined), and the origin of the ForgeHub page framing it ("" for
+// none), which is told when the diff is ready or failed (ForgeHub#357).
+const appJS = `import bundle from "./renderer.js";
 
 const root = document.getElementById("root");
 const theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 
 try {
-  const diff = await (await fetch("/diff.json")).json();
+  const diff = await (await fetch("diff.json")).json();
   bundle.mount(root, {
     mode: %s,
     diff,
@@ -56,8 +58,20 @@ try {
     previews: %s,
     onEvent: () => {},
   });
+  tell("ready");
 } catch (err) {
-  root.textContent = "Failed to render diff: " + (err && err.message ? err.message : String(err));
+  const message = err && err.message ? err.message : String(err);
+  root.textContent = "Failed to render diff: " + message;
+  tell("failed", message);
+}
+
+// Tells the ForgeHub page framing this one, and only that page, how it went,
+// so it can stop waiting, or offer forge's own tab instead.
+function tell(state, detail) {
+  const embedder = %s;
+  if (embedder && window.parent !== window) {
+    window.parent.postMessage({ type: "forge-diff", state, detail }, embedder);
+  }
 }
 `
 
@@ -85,10 +99,10 @@ type blobRef struct {
 func (p Payload) blobsJSON() string {
 	blobs := map[string]*blobRef{"base": nil, "head": nil}
 	if s := p.base(); s.present() {
-		blobs["base"] = &blobRef{URL: "/blob/base", Size: s.size()}
+		blobs["base"] = &blobRef{URL: "blob/base", Size: s.size()}
 	}
 	if s := p.head(); s.present() {
-		blobs["head"] = &blobRef{URL: "/blob/head", Size: s.size()}
+		blobs["head"] = &blobRef{URL: "blob/head", Size: s.size()}
 	}
 	b, err := json.Marshal(blobs)
 	if err != nil {
@@ -107,10 +121,10 @@ func (p Payload) previewsJS() string {
 	}
 	previews := map[string]*blobRef{"base": nil, "head": nil}
 	if s := p.previewBase(); s.present() {
-		previews["base"] = &blobRef{URL: "/preview/base", Size: s.size()}
+		previews["base"] = &blobRef{URL: "preview/base", Size: s.size()}
 	}
 	if s := p.previewHead(); s.present() {
-		previews["head"] = &blobRef{URL: "/preview/head", Size: s.size()}
+		previews["head"] = &blobRef{URL: "preview/head", Size: s.size()}
 	}
 	b, err := json.Marshal(previews)
 	if err != nil {
