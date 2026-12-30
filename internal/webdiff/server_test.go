@@ -310,3 +310,81 @@ func TestNoPreviewsWhenAbsent(t *testing.T) {
 		t.Errorf("app.js should pass no previews when none were made; got:\n%s", body)
 	}
 }
+
+// fileT writes content to a file of the test's own and returns its path.
+func fileT(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A side kept in a file is served from it, at the size it has on disk, and wins
+// over any bytes: a large model is never held in memory to be served.
+func TestServesSidesFromFiles(t *testing.T) {
+	p := newTestPayload(t)
+	p.Base, p.Head = nil, []byte("stale bytes")
+	p.BaseFile = fileT(t, "base.glb", "base from disk")
+	p.HeadFile = fileT(t, "head.glb", "head from a longer file")
+	h := withCSP(p.handler())
+	for path, want := range map[string]string{"/blob/base": "base from disk", "/blob/head": "head from a longer file"} {
+		resp := doGet(t, h, path)
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || string(body) != want {
+			t.Errorf("%s: %d %q, want 200 %q", path, resp.StatusCode, body, want)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "application/octet-stream" {
+			t.Errorf("%s: Content-Type = %q", path, ct)
+		}
+	}
+	body, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
+	if want := `{"base":{"url":"/blob/base","size":14},"head":{"url":"/blob/head","size":23}}`; !strings.Contains(string(body), want) {
+		t.Errorf("app.js missing %s; got:\n%s", want, body)
+	}
+}
+
+// A file is served with ranges, so a renderer can read a large one in parts.
+func TestServesAFileSideInRanges(t *testing.T) {
+	p := newTestPayload(t)
+	p.HeadFile = fileT(t, "head.glb", "0123456789")
+	req := httptest.NewRequest(http.MethodGet, "/blob/head", nil)
+	req.Header.Set("Range", "bytes=2-5")
+	rec := httptest.NewRecorder()
+	withCSP(p.handler()).ServeHTTP(rec, req)
+	resp := rec.Result()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusPartialContent || string(body) != "2345" || resp.Header.Get("Content-Range") != "bytes 2-5/10" {
+		t.Fatalf("got %d %q %q", resp.StatusCode, body, resp.Header.Get("Content-Range"))
+	}
+}
+
+// A side whose file has gone says so instead of serving nothing as if it were empty.
+func TestAFileSideThatHasGoneIsGone(t *testing.T) {
+	p := newTestPayload(t)
+	p.BaseFile = filepath.Join(t.TempDir(), "removed.glb")
+	if resp := doGet(t, withCSP(p.handler()), "/blob/base"); resp.StatusCode != http.StatusGone {
+		t.Fatalf("status %d, want 410", resp.StatusCode)
+	}
+}
+
+// Previews kept in files are served and sized from them, like the sides.
+func TestServesPreviewsFromFiles(t *testing.T) {
+	p := newTestPayload(t)
+	p.PreviewType = "model/gltf-binary"
+	p.PreviewHeadFile = fileT(t, "preview.glb", "glTF from disk")
+	h := withCSP(p.handler())
+	resp := doGet(t, h, "/preview/head")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != "glTF from disk" || resp.Header.Get("Content-Type") != "model/gltf-binary" {
+		t.Fatalf("got %d %q %q", resp.StatusCode, body, resp.Header.Get("Content-Type"))
+	}
+	if resp := doGet(t, h, "/preview/base"); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("a missing preview: %d, want 404", resp.StatusCode)
+	}
+	js, _ := io.ReadAll(doGet(t, h, "/app.js").Body)
+	if want := `previews: {"base":null,"head":{"url":"/preview/head","size":14}}`; !strings.Contains(string(js), want) {
+		t.Errorf("app.js missing %s; got:\n%s", want, js)
+	}
+}

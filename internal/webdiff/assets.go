@@ -79,7 +79,7 @@ function tell(state, detail) {
 // how many bytes it is.
 type blobRef struct {
 	URL  string `json:"url"`
-	Size int    `json:"size"`
+	Size int64  `json:"size"`
 }
 
 // blobsJSON describes the two byte sources the page serves.
@@ -98,11 +98,12 @@ type blobRef struct {
 // version" stays distinguishable from "there is one, and it is empty".
 func (p Payload) blobsJSON() string {
 	blobs := map[string]*blobRef{"base": nil, "head": nil}
-	if p.Base != nil {
-		blobs["base"] = &blobRef{URL: "blob/base", Size: len(p.Base)}
+	if s := p.base(); s.present() {
+		blobs["base"] = &blobRef{URL: "blob/base", Size: s.size()}
 	}
-	if p.Head != nil {
-		blobs["head"] = &blobRef{URL: "blob/head", Size: len(p.Head)}
+	if s := p.head(); s.present() {
+		blobs["head"] = &blobRef{URL: "blob/head", Size: s.size()}
+	}
 	}
 	b, err := json.Marshal(blobs)
 	if err != nil {
@@ -116,15 +117,16 @@ func (p Payload) blobsJSON() string {
 // .previews is optional, and a renderer that draws from previews degrades to
 // its change tree without them (FHR SPEC §7).
 func (p Payload) previewsJS() string {
-	if p.PreviewType == "" || (p.PreviewBase == nil && p.PreviewHead == nil) {
+	if p.PreviewType == "" || (!p.previewBase().present() && !p.previewHead().present()) {
 		return "undefined"
 	}
 	previews := map[string]*blobRef{"base": nil, "head": nil}
-	if p.PreviewBase != nil {
-		previews["base"] = &blobRef{URL: "preview/base", Size: len(p.PreviewBase)}
+	if s := p.previewBase(); s.present() {
+		previews["base"] = &blobRef{URL: "preview/base", Size: s.size()}
 	}
-	if p.PreviewHead != nil {
-		previews["head"] = &blobRef{URL: "preview/head", Size: len(p.PreviewHead)}
+	if s := p.previewHead(); s.present() {
+		previews["head"] = &blobRef{URL: "preview/head", Size: s.size()}
+	}
 	}
 	b, err := json.Marshal(previews)
 	if err != nil {
