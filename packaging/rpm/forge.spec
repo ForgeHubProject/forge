@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           forge
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Git-based version control CLI for 3D models and game assets
 
@@ -44,6 +44,10 @@ go test ./...
 %{_bindir}/forge
 
 %changelog
+* Thu Dec 31 2026 Yakup Atahanov <yakup.atahanow.b@gmail.com> - 1.2.0-1
+- New upstream release: no model held in memory to diff it; the --web page
+  under a secret path, to its own address only; --embed; forge completion
+
 * Mon Dec 28 2026 Yakup Atahanov <yakup.atahanow.b@gmail.com> - 1.1.0-1
 - New upstream release: diffs, history, merges and clone work with files
   kept in Git LFS; forge lfs; forge show --web; protocol 1.1 handlers get
