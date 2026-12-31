@@ -1,6 +1,6 @@
 # Maintainer: Toufic Majdalani <toufic@touficmajdalani.com>
 pkgname=forge-bin
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Git-based version control CLI with semantic diff and merge for 3D models, game assets, and binary formats"
 arch=('x86_64' 'aarch64')
@@ -14,8 +14,8 @@ options=(!strip)
 source_x86_64=("forge-amd64::${url}/releases/download/v${pkgver}/forge_v${pkgver}_linux_amd64")
 source_aarch64=("forge-arm64::${url}/releases/download/v${pkgver}/forge_v${pkgver}_linux_arm64")
 
-sha256sums_x86_64=('0818a8c2d2b05ff788f0307039b99a58bcef5dde5df34f707b4eaf9517024330')
-sha256sums_aarch64=('b1654412a32f5291fcf3a570661a8febf725c010c54def14018f8b1e520e2566')
+sha256sums_x86_64=('d705b051be2287b69a547a2de9cc5a323510d8e97f446fc99f498a1483208f38')
+sha256sums_aarch64=('57795f5784d0c2f4e6a8d833a968eb623a17c0bf68c28680730571eb35f704a2')
 
 package() {
     case "$CARCH" in

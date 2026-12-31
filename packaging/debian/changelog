@@ -1,3 +1,16 @@
+forge (1.2.0-1) noble; urgency=medium
+
+  * New upstream release 1.2.0:
+    - forge no longer loads a model into memory to diff it: protocol 1.1
+      handlers are handed the working tree's file, git-lfs's stored copy,
+      or a revision streamed out of git.
+    - The --web page is served under a secret path, to its own loopback
+      address only, and nothing may embed it; --embed shows the diff on a
+      ForgeHub page instead.
+    - forge completion bash|zsh.
+
+ -- Yakup Atahanov <yakup.atahanow.b@gmail.com>  Thu, 31 Dec 2026 12:00:00 +0000
+
 forge (1.1.0-1) noble; urgency=medium
 
   * New upstream release 1.1.0:
