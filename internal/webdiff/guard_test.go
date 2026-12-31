@@ -3,26 +3,28 @@ package webdiff
 import (
 	"bufio"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
 
-// serveT runs Serve on p and returns the page address it prints; the server
-// lives until the test binary exits.
+// serveT serves p as Serve does, on a listener of its own, and returns the
+// page address it says; the server is closed when the test ends. It reads what
+// serve writes from a pipe of its own: swapping os.Stdout would race with the
+// server goroutine (go test -race).
 func serveT(t *testing.T, p Payload) string {
 	t.Helper()
-	r, w, err := os.Pipe()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	stdout := os.Stdout
-	os.Stdout = w
-	go func() { _ = Serve(p, false) }()
+	t.Cleanup(func() { ln.Close() })
+	r, w := io.Pipe()
+	go func() { _ = serve(ln, p, false, w) }()
 	found := make(chan string, 1)
 	go func() {
 		re := regexp.MustCompile(`http://127\.0\.0\.1:\d+/[A-Za-z0-9_-]+/`)
@@ -37,11 +39,9 @@ func serveT(t *testing.T, p Payload) string {
 	}()
 	select {
 	case page := <-found:
-		os.Stdout = stdout
 		return page
 	case <-time.After(10 * time.Second):
-		os.Stdout = stdout
-		t.Fatal("Serve printed no page address")
+		t.Fatal("serve said no page address")
 		return ""
 	}
 }
