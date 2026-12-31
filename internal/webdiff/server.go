@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -113,6 +114,11 @@ func Serve(p Payload, openBrowser bool) error {
 	if err != nil {
 		return fmt.Errorf("starting local server: %w", err)
 	}
+	return serve(ln, p, openBrowser, os.Stdout)
+}
+
+// serve is Serve on a listener it's given, saying where the page is on out.
+func serve(ln net.Listener, p Payload, openBrowser bool, out io.Writer) error {
 	token, err := newToken()
 	if err != nil {
 		return err
@@ -128,15 +134,15 @@ func Serve(p Payload, openBrowser bool) error {
 	}
 	if p.EmbedURL != "" {
 		shown := p.EmbedURL + "#" + EmbedFragment(page, p.FilePath)
-		fmt.Printf("forge diff for %s — computed locally, shown on:\n\n    %s\n\nand served at:\n\n    %s\n\n", subject, p.EmbedURL, page)
-		fmt.Println("Press Ctrl-C to stop.")
+		fmt.Fprintf(out, "forge diff for %s — computed locally, shown on:\n\n    %s\n\nand served at:\n\n    %s\n\n", subject, p.EmbedURL, page)
+		fmt.Fprintln(out, "Press Ctrl-C to stop.")
 		if openBrowser {
 			tryOpen(shown)
 		}
 		return srv.Serve(ln)
 	}
-	fmt.Printf("forge diff for %s — computed locally, served at:\n\n    %s\n\n", subject, page)
-	fmt.Println("Press Ctrl-C to stop.")
+	fmt.Fprintf(out, "forge diff for %s — computed locally, served at:\n\n    %s\n\n", subject, page)
+	fmt.Fprintln(out, "Press Ctrl-C to stop.")
 	if openBrowser {
 		tryOpen(page)
 	}
