@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/forgehubproject/forge/internal/handler"
@@ -423,10 +425,68 @@ const subprocessWaitDelay = 2 * time.Second
 func runSubprocess(ctx context.Context, binary, subcommand string, stdin []byte) ([]byte, error) {
 	stdout, stderr, err := runProcess(ctx, binary, subcommand, stdin)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w (stderr: %s)",
-			filepath.Base(binary), subcommand, err, bytes.TrimSpace(stderr))
+		return nil, handlerFailed(ctx, binary, subcommand, err, stderr, nil)
 	}
 	return bytes.TrimSpace(stdout), nil
+}
+
+// handlerFailed says why a handler process did not finish. A handler killed
+// with SIGKILL that forge did not stop itself was almost always killed by the
+// system for running out of memory: the Linux OOM killer, or macOS under
+// memory pressure. "signal: killed" alone does not say that, so the error does,
+// with the sizes of the files the handler was working on (sizes, when known).
+func handlerFailed(ctx context.Context, binary, op string, err error, stderr []byte, sizes []int64) error {
+	name := filepath.Base(binary)
+	stderr = bytes.TrimSpace(stderr)
+	if !killedBySystem(ctx, err) {
+		return fmt.Errorf("%s %s: %w (stderr: %s)", name, op, err, stderr)
+	}
+	on := ""
+	if len(sizes) > 0 {
+		s := make([]string, len(sizes))
+		for i, n := range sizes {
+			s[i] = formatSize(n)
+		}
+		on = " on files of " + strings.Join(s, " and ")
+	}
+	if len(stderr) > 0 {
+		return fmt.Errorf("%s %s was killed by the system, most likely for running out of memory%s: %w (stderr: %s)", name, op, on, err, stderr)
+	}
+	return fmt.Errorf("%s %s was killed by the system, most likely for running out of memory%s: %w", name, op, on, err)
+}
+
+// killedBySystem says whether err is a handler that died of SIGKILL while its
+// call was still wanted. forge kills a handler with the same signal when the
+// call's context ends (a deadline, Ctrl-C), and that is forge's doing, not a
+// shortage of memory. On Windows no process dies of a signal, so this is false.
+func killedBySystem(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	ws, ok := exit.Sys().(interface {
+		Signaled() bool
+		Signal() syscall.Signal
+	})
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+}
+
+// formatSize writes a byte count the way forgerepo.FormatSize does (13 B,
+// 4.2 MB, 3.0 GB); forgerepo imports this package, so it cannot be used here.
+func formatSize(n int64) string {
+	const unit = 1000
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "kMGTPE"[exp])
 }
 
 // runProcess runs one handler call and hands back both streams, whatever its
@@ -525,6 +585,15 @@ func (h *SubprocessHandler) callFiles(op string, params map[string]any, result a
 		return err
 	}
 	stdout, stderr, runErr := runProcess(h.ctx, h.binaryPath, "call", body)
+	failed := func() error {
+		var sizes []int64
+		for _, f := range files {
+			if st, err := os.Stat(f); f != "" && err == nil {
+				sizes = append(sizes, st.Size())
+			}
+		}
+		return handlerFailed(h.ctx, h.binaryPath, op, runErr, stderr, sizes)
+	}
 	var resp struct {
 		Result json.RawMessage `json:"result"`
 		Error  string          `json:"error"`
@@ -532,7 +601,7 @@ func (h *SubprocessHandler) callFiles(op string, params map[string]any, result a
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &resp); err != nil {
 		if runErr != nil {
-			return fmt.Errorf("%s %s: %w (stderr: %s)", filepath.Base(h.binaryPath), op, runErr, bytes.TrimSpace(stderr))
+			return failed()
 		}
 		return fmt.Errorf("parsing %s output from %s: %w", op, h.id, err)
 	}
@@ -540,7 +609,7 @@ func (h *SubprocessHandler) callFiles(op string, params map[string]any, result a
 		return fmt.Errorf("%s %s: %s", filepath.Base(h.binaryPath), op, resp.Error)
 	}
 	if runErr != nil {
-		return fmt.Errorf("%s %s: %w (stderr: %s)", filepath.Base(h.binaryPath), op, runErr, bytes.TrimSpace(stderr))
+		return failed()
 	}
 	if result != nil {
 		if err := json.Unmarshal(resp.Result, result); err != nil {

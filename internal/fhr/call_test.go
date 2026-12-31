@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +59,9 @@ func actAsHandler(args []string) int {
 		_ = json.Unmarshal(stdin, &in)
 		b, _ := base64.StdEncoding.DecodeString(in.Base)
 		h, _ := base64.StdEncoding.DecodeString(in.Head)
+		if string(h) == "oom" {
+			killSelf()
+		}
 		out, _ := json.Marshal(fakeDiff(b, h))
 		fmt.Println(string(out))
 		return 0
@@ -101,6 +107,10 @@ func actAsHandler(args []string) int {
 		case "crash":
 			fmt.Fprintln(os.Stderr, "panic: the handler fell over")
 			return 2
+		case "oom": // what the kernel's OOM killer does to a handler
+			killSelf()
+		case "hang":
+			time.Sleep(time.Minute)
 		}
 		result = fakeDiff(blobs[0], blobs[1])
 	case "merge":
@@ -125,6 +135,14 @@ func actAsHandler(args []string) int {
 		return fakeAnswer(map[string]any{"result": result, "blobs": []int{len(out)}}, 0)
 	}
 	return fakeAnswer(map[string]any{"result": result}, 0)
+}
+
+// killSelf dies of SIGKILL, as a handler the system killed for its memory does
+// (on Windows the process is terminated, which no signal describes).
+func killSelf() {
+	p, _ := os.FindProcess(os.Getpid())
+	_ = p.Kill()
+	time.Sleep(time.Minute)
 }
 
 func fakeDiff(base, head []byte) handler.StructuredDiff {
@@ -329,6 +347,47 @@ func TestACrashedCallSaysWhatItPrinted(t *testing.T) {
 	_, err := h.Diff([]byte("a"), []byte("crash"))
 	if err == nil || !strings.Contains(err.Error(), "exit status 2") || !strings.Contains(err.Error(), "panic: the handler fell over") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAHandlerTheSystemKilledIsSaidToHaveRunOutOfMemory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no process dies of a signal on Windows")
+	}
+	for _, protocol := range []string{"1.1", "1.0"} {
+		h, _, _ := fakeBinary(t, protocol)
+		_, err := h.Diff([]byte("a"), []byte("oom"))
+		want := "diff was killed by the system, most likely for running out of memory"
+		if protocol == "1.1" { // the files transport knows what it handed over
+			want += " on files of 1 B and 3 B"
+		}
+		var exit *exec.ExitError
+		if err == nil || !strings.Contains(err.Error(), want+": signal: killed") || !errors.As(err, &exit) {
+			t.Errorf("protocol %s: err = %v, want it to say %q and wrap the exit", protocol, err, want)
+		}
+	}
+}
+
+func TestAHandlerForgeStoppedIsNotSaidToHaveRunOutOfMemory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no process dies of a signal on Windows")
+	}
+	fakeBinary(t, "1.1")
+	bin, _ := os.Executable()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	h := NewSubprocessHandler(ctx, bin, InstalledMeta{ID: "fake", Formats: []string{".fake"}})
+	_, err := h.Diff([]byte("a"), []byte("hang"))
+	if err == nil || strings.Contains(err.Error(), "memory") || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("err = %v, want forge's own kill reported as the deadline it was", err)
+	}
+}
+
+func TestSizesReadAsPeopleReadThem(t *testing.T) {
+	for n, want := range map[int64]string{13: "13 B", 999: "999 B", 4_200_000: "4.2 MB", 2_992_475_269: "3.0 GB"} {
+		if got := formatSize(n); got != want {
+			t.Errorf("formatSize(%d) = %q, want %q", n, got, want)
+		}
 	}
 }
 
