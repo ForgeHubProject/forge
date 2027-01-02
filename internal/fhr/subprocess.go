@@ -438,6 +438,11 @@ func runSubprocess(ctx context.Context, binary, subcommand string, stdin []byte)
 func handlerFailed(ctx context.Context, binary, op string, err error, stderr []byte, sizes []int64) error {
 	name := filepath.Base(binary)
 	stderr = bytes.TrimSpace(stderr)
+	// When forge itself stopped the call (ctx.Err() set), surface that error
+	// instead of the raw "signal: killed" from exec.CommandContext.
+	if ctx != nil && ctx.Err() != nil {
+		return fmt.Errorf("%s %s: %w (stderr: %s)", name, op, ctx.Err(), stderr)
+	}
 	if !killedBySystem(ctx, err) {
 		return fmt.Errorf("%s %s: %w (stderr: %s)", name, op, err, stderr)
 	}
