@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -719,6 +720,7 @@ func buildCloneOptions(rawURL, token, sshKeyPath, sshPassword string) (*gogit.Cl
 
 	if isSSHURL(rawURL) {
 		if agent, err := gogitssh.NewSSHAgentAuth(sshUser(rawURL)); err == nil {
+			askForKnownHostKeyTypes(&agent.HostKeyCallbackHelper, rawURL)
 			opts.Auth = agent
 			return opts, nil
 		}
@@ -732,6 +734,7 @@ func buildCloneOptions(rawURL, token, sshKeyPath, sshPassword string) (*gogit.Cl
 				sshKeyPath, err, sshKeyPath,
 			)
 		}
+		askForKnownHostKeyTypes(&keys.HostKeyCallbackHelper, rawURL)
 		opts.Auth = keys
 		return opts, nil
 	}
@@ -965,6 +968,53 @@ func forgeHubErrorMessage(body []byte, status int) string {
 func isSSHURL(rawURL string) bool {
 	ep, err := transport.NewEndpoint(rawURL)
 	return err == nil && ep.Protocol == "ssh"
+}
+
+// askForKnownHostKeyTypes makes the SSH handshake ask for the kinds of host key
+// known_hosts holds for the URL's host, as OpenSSH does. go-git's key and agent
+// logins check the key against known_hosts but ask for Go's default order,
+// ECDSA before ed25519. ssh records only the key it was shown, ed25519 by
+// default, so against a server that also has an ECDSA key the check compared
+// the wrong kind of key and failed with "knownhosts: key mismatch".
+//
+// The key is still checked, against the same files. With no known_hosts to
+// read, h is left alone and go-git's own error stands.
+func askForKnownHostKeyTypes(h *gogitssh.HostKeyCallbackHelper, rawURL string) {
+	addr, ok := sshDialAddress(rawURL)
+	if !ok {
+		return
+	}
+	db, err := gogitssh.NewKnownHostsDb()
+	if err != nil {
+		return
+	}
+	h.HostKeyCallback = db.HostKeyCallback()
+	h.HostKeyAlgorithms = db.HostKeyAlgorithms(addr)
+}
+
+// sshDialAddress is the host:port go-git dials for rawURL, which is the name
+// the host key is checked under: HostName and Port from ~/.ssh/config when it
+// names the host, else the URL's own, port 22 when it gives none.
+func sshDialAddress(rawURL string) (string, bool) {
+	ep, err := transport.NewEndpoint(rawURL)
+	if err != nil || ep.Host == "" {
+		return "", false
+	}
+	host, port := ep.Host, ep.Port
+	if cfg := gogitssh.DefaultSSHConfig; cfg != nil {
+		if name := cfg.Get(ep.Host, "Hostname"); name != "" {
+			host = name
+			if p, err := strconv.Atoi(cfg.Get(ep.Host, "Port")); err == nil {
+				port = p
+			}
+		}
+	}
+	if port <= 0 {
+		port = 22
+	}
+	// An IPv6 address keeps its brackets in the URL; JoinHostPort adds them.
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return net.JoinHostPort(host, strconv.Itoa(port)), true
 }
 
 // sshUser is the account the URL names; ForgeHub's default when it names none.
